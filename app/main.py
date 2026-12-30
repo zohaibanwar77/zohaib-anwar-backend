@@ -310,7 +310,7 @@ def safe_fetch(url: str):
     opener = urllib.request.build_opener(_NoRedirect)
     for _ in range(6):
         validate_public_url(current)
-        req = urllib.request.Request(current, headers={"User-Agent":"ShellHunt-Pro/5.7.8 (+https://zohaibanwar77.github.io/ShellHunt-Pro/)"})
+        req = urllib.request.Request(current, headers={"User-Agent":"ShellHunt-Pro/5.7.9 (+https://zohaibanwar77.github.io/ShellHunt-Pro/)"})
         try:
             resp = opener.open(req, timeout=10)
             status, headers, body = resp.status, dict(resp.headers), resp.read(2_000_000).decode("utf-8","ignore")
