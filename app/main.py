@@ -320,7 +320,7 @@ def safe_fetch(url: str):
         loc = headers.get("Location") or headers.get("location")
         if status in (301,302,303,307,308) and loc:
             current = urljoin(current, loc); continue
-        return FetchResult(status=status, final_url=current, headers=headers, body=body, redirect_chain=chain)
+        return FetchResult(url=url, status=status, final_url=current, headers=headers, body=body, redirect_chain=chain)
     raise HTTPException(400, "Too many redirects")
 
 @app.post("/api/scan")
