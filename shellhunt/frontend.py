@@ -52,6 +52,11 @@ class FrontendFinding:
     source: str = ""
     why: str = ""
     fix: str = ""
+    # Scan-report rule: damage, possible attacks, defense, benefit.
+    impact: str = ""
+    attacks: list = field(default_factory=list)
+    defense: str = ""
+    benefit: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -68,11 +73,189 @@ class FetchResult:
     truncated: bool = False
 
 
+# --- report guidance: damage, attacks, defense, benefit for every finding ---
+# Zohaib's scan-report rule (2026-12-30): a finding must not only name the
+# vulnerability, it must explain the harm, the attacks it enables, how to
+# defend, and the benefit of defending.
+_GUIDANCE = [
+    # (category, title keywords, impact, attacks, defense, benefit)
+    ("weak_header", ("unsafe-inline",),
+     "Your Content-Security-Policy lets inline scripts run, so the browser cannot tell your own scripts from an attacker's injected script. One XSS hole anywhere on the page becomes full script execution in your visitors' browsers.",
+     ["Cross-Site Scripting (XSS): injected script runs as your site", "Session/cookie theft and account hijack", "Fake login forms and phishing inside your real page", "Visitor redirects to scam or malware sites, page defacement"],
+     "Remove 'unsafe-inline' from script-src. Move inline scripts into files, or allow only trusted inline code with a per-response nonce or hash. Escape all user input, test first with Content-Security-Policy-Report-Only, then enforce.",
+     "CSP becomes a real safety net: even if an attacker finds an injection point, the browser blocks their script, protecting visitors, accounts and your reputation."),
+    ("missing_header", ("hsts", "strict-transport"),
+     "Without HSTS, a visitor's first request can go over plain HTTP and be intercepted before the redirect to HTTPS, exposing cookies and page content on public Wi-Fi.",
+     ["SSL stripping: attacker forces the HTTP version and reads/modifies traffic", "Session hijacking on café/hotel Wi-Fi", "Injected content or fake pages over the unencrypted hop"],
+     "Add Strict-Transport-Security: max-age=31536000; includeSubDomains on every HTTPS response (add preload only after testing).",
+     "Browsers always use HTTPS for your site, closing the downgrade window and protecting logins and cookies on untrusted networks."),
+    ("missing_header", ("content-security-policy",),
+     "Without a Content-Security-Policy, the browser runs scripts from anywhere. Any XSS or injected script faces no second line of defence.",
+     ["XSS payloads execute without restriction", "Injected miners/skimmers load from attacker servers", "Data exfiltration to arbitrary external hosts"],
+     "Add a Content-Security-Policy that only allows scripts/styles/images from hosts you trust (start with default-src 'self', test in Report-Only mode, then enforce).",
+     "Even if a script is injected, the browser refuses to run or connect to untrusted code — defence in depth for every visitor."),
+    ("missing_header", ("clickjacking", "x-frame"),
+     "Your pages can be embedded invisibly inside an attacker's page, so visitors think they are clicking the attacker's buttons while actually clicking yours.",
+     ["Clickjacking: tricked clicks on Like/Transfer/Delete/Allow buttons", "UI redressing to approve permissions or payments", "Credential entry into a framed real login page"],
+     "Add X-Frame-Options: SAMEORIGIN or CSP frame-ancestors 'self' (use DENY if the page never needs framing).",
+     "Attacker sites can no longer frame your pages, so clicks on your site are really your visitors' own choices."),
+    ("missing_header", ("x-content-type",),
+     "Without nosniff, browsers may guess a file's type. An uploaded image or text file containing script can be treated as JavaScript/HTML and executed.",
+     ["MIME-sniffing XSS via uploaded files", "Stored XSS through avatars/attachments served from your domain"],
+     "Add X-Content-Type-Options: nosniff and serve uploads with correct Content-Type (ideally from a separate domain).",
+     "Browsers respect the declared file type, closing a classic upload-to-XSS path."),
+    ("missing_header", ("referrer",),
+     "Full page URLs leak to every external site your visitors click through to — including URLs containing tokens, search terms or private paths.",
+     ["Password-reset/session tokens in URLs leaked via Referer", "Privacy leakage of internal paths and user activity to third parties"],
+     "Add Referrer-Policy: strict-origin-when-cross-origin (or no-referrer for sensitive areas).",
+     "External sites only see your domain name, keeping tokens and private URLs private."),
+    ("missing_header", ("permissions-policy",),
+     "Any script on the page — including a compromised third-party script — can ask for camera, microphone or location access in your site's name.",
+     ["Camera/microphone spying prompts abused by injected scripts", "Geolocation tracking of visitors without need"],
+     "Add Permissions-Policy disabling features you do not use, e.g. camera=(), microphone=(), geolocation=().",
+     "Powerful device features stay off unless you deliberately enable them, shrinking what injected code can abuse."),
+    ("no_https", (),
+     "Everything visitors send and receive — passwords, cookies, form data — travels in plain text that anyone on the network path can read or change.",
+     ["Password and session theft on public Wi-Fi", "Man-in-the-middle content injection (ads, miners, fake forms)", "Search engines and browsers mark the site Not Secure"],
+     "Install a free TLS certificate (e.g. Let's Encrypt), redirect all HTTP to HTTPS, then add HSTS.",
+     "Traffic becomes private and tamper-proof, browsers show the padlock, and visitor trust and SEO improve."),
+    ("info_disclosure", (),
+     "The exact server software version tells attackers precisely which known exploits to try against you.",
+     ["Targeted exploitation of known CVEs for that version", "Faster automated scanning and fingerprinting of your stack"],
+     "Hide version numbers in the Server header and error pages; keep the software patched.",
+     "Attackers must guess your stack, and automated exploit kits skip you more often."),
+    ("cookie_flags", (),
+     "Cookies without Secure/HttpOnly/SameSite can leak over HTTP, be read by injected JavaScript, or be sent on cross-site requests — each path can hand an attacker a logged-in session.",
+     ["Session hijacking via stolen cookie (XSS or network sniffing)", "Cross-Site Request Forgery (CSRF) riding the cookie", "Account takeover without knowing the password"],
+     "Set Secure; HttpOnly; SameSite=Lax (Strict for admin) on session cookies, and rotate session IDs after login.",
+     "Even if a script is injected or traffic is sniffed, the session cookie stays out of reach and accounts stay safe."),
+    ("tls", ("expired",),
+     "Browsers block visitors with a full-page warning, so real users leave and any who click through have no guarantee they reached your real server.",
+     ["Man-in-the-middle interception behind the warning", "Lost customers, trust and search ranking"],
+     "Renew the certificate immediately and enable auto-renewal with expiry alerts.",
+     "Visitors reach you without warnings and the encrypted connection is trustworthy again."),
+    ("tls", ("expires in",),
+     "The certificate will expire soon; if renewal is missed, the site breaks for every visitor at once.",
+     ["Sudden browser blocking and downtime at expiry", "Emergency fixes under pressure, mistakes and lost sales"],
+     "Renew now, enable auto-renewal, and monitor expiry with alerts at 30/14/7 days.",
+     "No surprise outage, no warning pages, continuous visitor trust."),
+    ("tls", ("weak tls",),
+     "Old TLS versions have known cryptographic attacks and are rejected by modern browsers and compliance standards (PCI DSS).",
+     ["Downgrade/POODLE-style decryption attacks", "Failed PCI/compliance scans, payment-provider penalties"],
+     "Disable TLS below 1.2 on the server; prefer TLS 1.3 with strong ciphers.",
+     "Modern encryption only, compliance passes, and browsers connect without warnings."),
+    ("tls", ("could not be verified",),
+     "The certificate chain, hostname or expiry could not be verified, so visitors cannot be sure they are talking to your real server.",
+     ["Man-in-the-middle interception with a fake certificate", "Browser warnings driving visitors away"],
+     "Fix the certificate chain/hostname on the server and test with an SSL checker until the chain validates cleanly.",
+     "Every browser can verify your identity, restoring the padlock and visitor confidence."),
+    ("redirect_chain", ("downgrade",),
+     "Visitors start on encrypted HTTPS and are sent down to plain HTTP, where their data and cookies can be read or modified.",
+     ["Session theft after the downgrade hop", "Content injection into the HTTP page"],
+     "Keep every redirect on HTTPS and add HSTS so browsers refuse the downgrade.",
+     "The whole journey stays encrypted; no weak hop for attackers to exploit."),
+    ("redirect_chain", ("leaves your domain",),
+     "Visitors to your site are sent to a different domain. If you did not set this up, your site is likely hacked and feeding traffic to spam or phishing.",
+     ["Phishing: your trusted link lands on a fake login page", "Malware/scam redirects destroying your reputation and SEO"],
+     "Confirm every redirect target is intentional; if not, remove it and audit .htaccess, plugins and theme files for the injection.",
+     "Your visitors land where you intend, protecting trust, SEO and your brand."),
+    ("redirect_chain", ("long redirect",),
+     "Many redirect hops slow every visit and can hide one malicious hop in the middle of the chain.",
+     ["Hidden malicious hop among legitimate redirects", "Slow pages, lost visitors and weaker SEO"],
+     "Link directly to the final URL and remove unnecessary hops.",
+     "Faster loading, cleaner SEO, and a chain you can audit at a glance."),
+    ("http_status", (),
+     "The page returns an error, so visitors and search engines see a broken site; error pages can also leak server details.",
+     ["Lost visitors/customers and SEO ranking", "Information leakage from detailed error pages"],
+     "Check the URL and server logs, fix the cause, and serve a clean custom error page without technical details.",
+     "Visitors reach working pages and attackers learn nothing from errors."),
+    ("mixed_content", (),
+     "An HTTPS page loading HTTP resources lets a network attacker modify those resources — a tampered script owns the whole page despite the padlock.",
+     ["Man-in-the-middle script replacement leading to XSS", "Cookie/data leakage through the HTTP resource"],
+     "Serve every script, style and image over HTTPS (or remove it), then add CSP upgrade-insecure-requests as a safety net.",
+     "The padlock means the whole page is protected, not just part of it."),
+    ("hidden_iframe", (),
+     "An invisible iframe silently loads external content in your visitors' browsers — a classic sign the site is compromised.",
+     ["Drive-by exploit kits and malware downloads", "Crypto mining and click-fraud using visitor devices", "Phishing content loaded under your domain's trust"],
+     "Remove the iframe immediately and audit how it was injected (plugins, theme, uploads, credentials); restore clean files if unsure.",
+     "Visitors are no longer exposed to hidden payloads and your domain stops serving attacker content."),
+    ("external_iframe", (),
+     "Third-party iframes can change their content at any time without your knowledge, showing anything inside your page frame.",
+     ["Swapped ad/widget content: scams or phishing in your layout", "Tracking of your visitors by the third party"],
+     "Keep only iframes you recognise, load them over HTTPS, and add sandbox attributes where possible.",
+     "You control what appears on your pages and limit third-party tracking."),
+    ("external_script", ("could not be fetched",),
+     "A script your page loads could not be checked — it may be dead, blocked, or changed, and unaudited code runs with full page privileges.",
+     ["Broken features for visitors", "Hijacked/expired script domain serving attacker code"],
+     "Verify the script URL is alive and intended; self-host critical scripts or add SRI hashes.",
+     "Every script on the page is known, alive and integrity-checked."),
+    ("external_script", (),
+     "Every external script runs with full privileges on your page: it can read forms, cookies (non-HttpOnly) and page content. If that provider is breached, your visitors are too.",
+     ["Supply-chain attack: compromised CDN/provider script steals data", "Card skimming or credential theft via a trusted-looking script"],
+     "Keep only scripts you recognise, prefer self-hosting, and add Subresource Integrity (SRI) hashes plus a strict CSP.",
+     "A third-party breach cannot silently turn into your breach; changed scripts are blocked by the browser."),
+    ("spam_injection", (),
+     "Hidden spam text/links mean someone injected content into your site. Search engines penalise it and it proves an entry point exists for worse payloads.",
+     ["SEO poisoning: your domain ranks for pharma/casino spam", "The same hole used next for skimmers, miners or redirects", "Google Safe Browsing blacklist warnings"],
+     "Remove the injected content, find and patch the vulnerable plugin/theme/upload path, update everything and rotate credentials.",
+     "Your SEO and reputation recover, and the entry point is closed before it is used for theft."),
+    ("defacement", (),
+     "Your page content was replaced by an attacker. Beyond embarrassment, defacement proves full write access — data theft may already have happened.",
+     ["Visitor trust destroyed, possible malware served from your domain", "Stolen database/credentials behind the scenes"],
+     "Take the site offline or restore from a clean backup, patch the entry point, rotate all passwords/keys, and check for backdoors.",
+     "You regain control, stop serving attacker content, and close the hole they used."),
+    ("crypto_miner", (),
+     "Visitors' CPUs are being used to mine cryptocurrency for someone else: devices slow down, batteries drain, and it proves injected code is running on your site.",
+     ["Resource theft from every visitor", "The same injection channel delivering skimmers or malware next"],
+     "Remove the miner script, find how it was injected, audit plugins/themes/uploads and rotate credentials.",
+     "Visitors get a fast site again and the compromise channel is closed."),
+    ("js_obfuscation", (),
+     "Deliberately hidden code cannot be reviewed, so neither you nor security tools can tell what it really does until it acts.",
+     ["Hidden skimmers, miners or backdoors inside unreadable code", "Payloads that activate only for real visitors/checkout pages"],
+     "Decode/unpack the code offline and review it; replace anything you cannot explain with readable code you control.",
+     "All code on your site is auditable, so malicious behaviour has nowhere to hide."),
+    ("card_skimmer", (),
+     "This is the Magecart pattern: customers' card numbers are copied at checkout and sent to an attacker. Every transaction is being stolen in real time.",
+     ["Payment card theft and fraudulent charges for customers", "PCI DSS fines, payment-provider termination, legal liability"],
+     "Take checkout offline now, remove the script, preserve evidence, notify your payment provider and affected customers per PCI rules, then find the injection path.",
+     "Card theft stops immediately and you limit legal/financial damage by acting fast and transparently."),
+    ("data_exfiltration", (),
+     "User input, keystrokes or cookies are being sent to an external server — credentials and personal data are leaving your site as visitors type.",
+     ["Password theft and account takeover", "Personal/financial data breach with legal notification duties"],
+     "Remove the script immediately, audit how it was added, force password resets if credentials may be affected, and set HttpOnly on session cookies.",
+     "Visitor data stays on your site and stolen-credential risk is cut off."),
+    ("suspicious_redirect", (),
+     "Your visitors are being sent to an external site by script. Injected redirects are how hacked sites monetise traffic through scams.",
+     ["Phishing pages that harvest your visitors' logins", "Malware/scam sites damaging your reputation and SEO"],
+     "Remove the redirect if you did not add it; check .htaccess, theme and plugin files for the injection.",
+     "Visitors stay on your site and your traffic stops feeding attackers."),
+    ("js_injection", (),
+     "Scripts written dynamically into the page bypass normal source review, so malicious code can appear only at runtime.",
+     ["Runtime-only skimmers/miners invisible in page source", "Bypassing CSP and code-review checks"],
+     "Load scripts with normal tags from hosts you control, with SRI hashes and a strict CSP.",
+     "Every script is visible, reviewable and integrity-checked before it runs."),
+]
+
+def _guidance(category: str, title: str, why: str = "", fix: str = ""):
+    """Return (impact, attacks, defense, benefit) for a finding."""
+    t = (title or "").lower()
+    for cat, keys, impact, attacks, defense, benefit in _GUIDANCE:
+        if cat == category and (not keys or any(k in t for k in keys)):
+            return impact, list(attacks), defense, benefit
+    # Generic fallback so no finding ever ships without the four parts.
+    impact = why or "This weakness can be abused against your visitors or your site if left unfixed."
+    return (impact,
+            ["Attackers probe for exactly this weakness with automated scanners"],
+            fix or "Review and fix this finding, then rescan to confirm.",
+            "Fixing it removes an attack path and keeps visitor trust in your site.")
+
+
 def _finding(category, severity, title, evidence="", line=None, source="",
              why="", fix=""):
+    impact, attacks, defense, benefit = _guidance(category, title, why, fix)
     return FrontendFinding(category, severity, title,
                            " ".join(str(evidence).split())[:240], line,
-                           source, why, fix)
+                           source, why, fix, impact, attacks, defense, benefit)
 
 
 def _line(text: str, pos: int) -> int:
@@ -681,6 +864,16 @@ def format_frontend_text(report: dict) -> str:
             lines.append(f"  Why: {f['why']}")
         if f.get("fix"):
             lines.append(f"  Fix: {f['fix']}")
+        if f.get("impact"):
+            lines.append(f"  Damage / risk: {f['impact']}")
+        if f.get("attacks"):
+            lines.append("  Possible attacks:")
+            for attack in f["attacks"]:
+                lines.append(f"    - {attack}")
+        if f.get("defense"):
+            lines.append(f"  How to defend: {f['defense']}")
+        if f.get("benefit"):
+            lines.append(f"  Benefit of fixing: {f['benefit']}")
     lines.append("")
     lines.append("Limitations: " + " ".join(report["limitations"]))
     return "\n".join(lines) + "\n"
