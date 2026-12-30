@@ -20,6 +20,7 @@ this limitation explicitly.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import socket
@@ -765,6 +766,7 @@ def check_tls(url: str, timeout: int = TIMEOUT) -> dict | None:
         expires = datetime.strptime(expiry, "%b %d %H:%M:%S %Y %Z").replace(
             tzinfo=timezone.utc)
         days_left = (expires - datetime.now(timezone.utc)).days
+        expiry = expires.strftime("%d %b %Y")
     except ValueError:
         pass
     issuer = ", ".join(f"{k}={v}" for part in cert.get("issuer", ())
@@ -773,7 +775,84 @@ def check_tls(url: str, timeout: int = TIMEOUT) -> dict | None:
             "protocol": protocol}
 
 
+def _registrable_domain(host: str) -> str:
+    host = (host or "").strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def parse_rdap_expiry(payload: dict, now=None) -> dict | None:
+    """Extract registration expiry + registrar from an RDAP response."""
+    if not isinstance(payload, dict):
+        return None
+    expires = ""
+    for event in payload.get("events") or []:
+        if str(event.get("eventAction", "")).lower() == "expiration":
+            expires = str(event.get("eventDate", ""))
+            break
+    if not expires:
+        return None
+    registrar = ""
+    for entity in payload.get("entities") or []:
+        if "registrar" in [str(r).lower() for r in entity.get("roles") or []]:
+            for item in (entity.get("vcardArray") or [None, []])[1]:
+                if item and item[0] == "fn":
+                    registrar = str(item[3])
+                    break
+            if registrar:
+                break
+    days_left = None
+    try:
+        when = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        days_left = (when - (now or datetime.now(timezone.utc))).days
+        expires = when.strftime("%d %b %Y")
+    except ValueError:
+        pass
+    return {"expires": expires, "days_left": days_left,
+            "registrar": registrar}
+
+
+def check_domain_expiry(url: str, opener=None) -> dict | None:
+    """Domain registration expiry via RDAP (rdap.org bootstrap).
+
+    Read-only public lookup; any failure (private TLD, no RDAP,
+    offline) returns None so the report degrades gracefully.
+    """
+    host = _registrable_domain(urlparse(url).hostname or "")
+    if not host or "." not in host or not re.fullmatch(
+            r"[a-z0-9.-]+", host):
+        return None
+    tld = host.rsplit(".", 1)[-1]
+    urls = []
+    if tld in ("com", "net", "cc", "tv", "name"):
+        urls.append(f"https://rdap.verisign.com/{tld}/v1/domain/{host}")
+    urls.append(f"https://rdap.org/domain/{host}")
+    payload = None
+    for url in urls:
+        try:
+            req = Request(url, headers={"User-Agent": USER_AGENT,
+                                        "Accept": "application/rdap+json"})
+            open_fn = opener or (lambda r: __import__(
+                "urllib.request", fromlist=["urlopen"]).urlopen(r, timeout=8))
+            with open_fn(req) as resp:
+                payload = json.loads(resp.read(1_000_000).decode(
+                    "utf-8", "replace"))
+            break
+        except Exception:
+            continue
+    if payload is None:
+        return None
+    info = parse_rdap_expiry(payload)
+    if info:
+        info["domain"] = host
+    return info
+
+
 def scan_url(url: str, fetcher=fetch_url, tls_checker=check_tls,
+             domain_checker=check_domain_expiry,
              fetch_external_scripts: bool = True,
              max_external_scripts: int = 10) -> dict:
     """Full remote frontend scan.  Returns a JSON-ready report dict."""
@@ -818,6 +897,12 @@ def scan_url(url: str, fetcher=fetch_url, tls_checker=check_tls,
                                    base_url=result.final_url)
     summary = {sev.lower(): sum(1 for f in findings if f.severity == sev)
                for sev in SEVERITIES}
+    headers_l = {k.lower(): (v[0] if isinstance(v, list) and v else v)
+                 for k, v in (result.headers or {}).items()}
+    try:
+        domain_info = domain_checker(result.final_url)
+    except Exception:
+        domain_info = None
     return {
         "tool": "ShellHunt-Pro",
         "version": __version__,
@@ -827,6 +912,9 @@ def scan_url(url: str, fetcher=fetch_url, tls_checker=check_tls,
         "status": result.status,
         "redirect_chain": result.redirect_chain,
         "tls": tls_info,
+        "domain": domain_info,
+        "server": str(headers_l.get("server", "") or ""),
+        "powered_by": str(headers_l.get("x-powered-by", "") or ""),
         "external_scripts_checked": external_scripts,
         "summary": summary,
         "findings": [f.to_dict() for f in findings],
@@ -851,6 +939,14 @@ def format_frontend_text(report: dict) -> str:
         tls = report["tls"]
         lines.append(f"TLS:        {tls.get('protocol','?')}, expires "
                      f"{tls.get('expires','?')} ({tls.get('days_left','?')} days)")
+    if report.get("domain"):
+        d = report["domain"]
+        lines.append(f"Domain:     {d.get('domain','')} expires "
+                     f"{d.get('expires','?')} ({d.get('days_left','?')} days)"
+                     + (f" via {d['registrar']}" if d.get("registrar") else ""))
+    if report.get("server") or report.get("powered_by"):
+        lines.append("Server:     " + " · ".join(
+            x for x in (report.get("server"), report.get("powered_by")) if x))
     s = report["summary"]
     lines.append(f"Critical/High/Medium/Low/Info: {s['critical']}/{s['high']}/"
                  f"{s['medium']}/{s['low']}/{s['info']}")
