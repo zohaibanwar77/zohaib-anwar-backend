@@ -1,0 +1,59 @@
+import os, sys, tempfile
+os.environ["DATABASE_PATH"] = tempfile.mktemp(suffix=".db")
+os.environ["ADMIN_EMAIL"] = "admin@example.com"; os.environ["ADMIN_PASSWORD"] = "adminpass123"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from fastapi.testclient import TestClient
+from app.main import app, init_db
+init_db(); c = TestClient(app)
+def auth(t): return {"Authorization": f"Bearer {t}"}
+def signup(email="student@example.com"):
+    r = c.post("/api/auth/signup", json={"name":"Test Student","email":email,"password":"password123"})
+    assert r.status_code == 200, r.text; return r.json()["token"]
+def admin_token():
+    r = c.post("/api/auth/login", json={"email":"admin@example.com","password":"adminpass123"})
+    assert r.status_code == 200, r.text; return r.json()["token"]
+
+def test_health(): assert c.get("/api/health").json()["status"] == "ok"
+def test_signup_login_me():
+    t = signup(); assert c.get("/api/me", headers=auth(t)).json()["email"] == "student@example.com"
+    assert c.post("/api/auth/login", json={"email":"student@example.com","password":"password123"}).status_code == 200
+    assert c.post("/api/auth/login", json={"email":"student@example.com","password":"wrong"}).status_code == 401
+def test_duplicate_signup(): assert c.post("/api/auth/signup", json={"name":"X Y","email":"student@example.com","password":"password123"}).status_code == 409
+def test_courses_seeded():
+    rows = c.get("/api/courses").json(); assert rows[0]["slug"] == "ccna-complete" and rows[0]["price_usd"] == 50
+    d = c.get("/api/courses/ccna-complete").json(); assert len(d["lessons"]) == 12 and d["enrolled"] is False
+def test_enrollment_flow_and_certificate():
+    t = signup("flow@example.com")
+    assert c.post("/api/courses/ccna-complete/enroll", headers=auth(t)).json()["status"] == "pending"
+    # locked before approval
+    assert c.post("/api/lessons/1/complete", headers=auth(t)).status_code == 403
+    at = admin_token()
+    eid = [e for e in c.get("/api/admin/enrollments", headers=auth(at)).json() if e["email"]=="flow@example.com"][0]["id"]
+    assert c.post(f"/api/admin/enrollments/{eid}", json={"status":"approved"}, headers=auth(at)).status_code == 200
+    assert c.get("/api/courses/ccna-complete", headers=auth(t)).json()["enrolled"] is True
+    for lid in range(1, 13): assert c.post(f"/api/lessons/{lid}/complete", headers=auth(t)).status_code == 200
+    dash = c.get("/api/me/dashboard", headers=auth(t)).json(); assert dash["courses"][0]["percent"] == 100
+    cert = c.get("/api/me/certificate/ccna-complete", headers=auth(t))
+    assert cert.status_code == 200 and "Certificate of Completion" in cert.text
+def test_admin_only():
+    t = signup("plain@example.com")
+    assert c.get("/api/admin/enrollments", headers=auth(t)).status_code == 403
+def test_contact_newsletter():
+    assert c.post("/api/contact", json={"name":"A","email":"a@example.com","subject":"Hi","body":"Hello Zohaib"}).status_code == 200
+    assert c.post("/api/newsletter", json={"email":"n@example.com"}).status_code == 200
+    assert c.post("/api/newsletter", json={"email":"n@example.com"}).status_code == 200
+def test_reviews_moderated():
+    t = signup("rev@example.com")
+    assert c.post("/api/reviews", json={"rating":5,"body":"Best CCNA course"}, headers=auth(t)).status_code == 200
+    assert all("Best CCNA" not in r["body"] for r in c.get("/api/reviews").json())
+    at = admin_token()
+    # approve via admin endpoint (id lookup through rejection-safe path: try ids)
+    for rid in range(1, 5):
+        if c.post(f"/api/admin/reviews/{rid}", json={"status":"approved"}, headers=auth(at)).status_code == 200: break
+    assert any("Best CCNA" in r["body"] for r in c.get("/api/reviews").json())
+def test_scan_ssrf_blocked():
+    for url in ["http://127.0.0.1/admin","http://localhost:8000","http://192.168.1.1","http://10.0.0.5","file:///etc/passwd"]:
+        r = c.post("/api/scan", json={"url": url}); assert r.status_code == 400, (url, r.text)
+def test_scan_rate_limit():
+    codes = [c.post("/api/scan", json={"url":"http://127.0.0.1"}).status_code for _ in range(8)]
+    assert 429 in codes
