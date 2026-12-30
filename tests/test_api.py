@@ -57,3 +57,20 @@ def test_scan_ssrf_blocked():
 def test_scan_rate_limit():
     codes = [c.post("/api/scan", json={"url":"http://127.0.0.1"}).status_code for _ in range(8)]
     assert 429 in codes
+def test_scan_findings_have_damage_attacks_defense_benefit():
+    # Scan-report rule: every finding explains harm, attacks, defense, benefit.
+    from shellhunt.frontend import FetchResult, scan_url
+    def fake(url):
+        return FetchResult(url=url, final_url=url, status=200,
+            headers={"Content-Security-Policy": "script-src 'self' 'unsafe-inline'"},
+            body="<html><body>hi</body></html>",
+            redirect_chain=[{"url": url, "status": 200}])
+    report = scan_url("https://example.com", fetcher=fake,
+                      tls_checker=lambda u: {"days_left": 90, "protocol": "TLSv1.3",
+                                             "issuer": "X", "expires": "soon"},
+                      fetch_external_scripts=False)
+    assert report["findings"]
+    for f in report["findings"]:
+        assert f["impact"] and f["attacks"] and f["defense"] and f["benefit"], f
+    csp = [f for f in report["findings"] if "unsafe-inline" in f["title"]][0]
+    assert "XSS" in " ".join(csp["attacks"]) or "Cross-Site" in " ".join(csp["attacks"])
