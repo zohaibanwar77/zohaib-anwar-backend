@@ -1,7 +1,7 @@
 """Zohaib Anwar — VIP backend: student portal, courses, contact, reviews, scan demo.
 FastAPI + SQLite (zero setup). Payment details stay DM-only: admin approves
 enrollment after verifying payment manually (no card handling here)."""
-import base64, hashlib, hmac, ipaddress, json, os, re, secrets, smtplib, socket, sqlite3, sys, time
+import base64, hashlib, hmac, ipaddress, json, logging, os, re, secrets, smtplib, socket, sqlite3, sys, time
 from email.message import EmailMessage
 from contextlib import contextmanager
 from pathlib import Path
@@ -9,6 +9,7 @@ from urllib.parse import urlparse, urljoin
 import urllib.request, urllib.error, ssl
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 
@@ -24,6 +25,26 @@ app = FastAPI(title="Zohaib Anwar Portal API", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=[
     "https://zohaibanwar77.github.io", "http://localhost:8000", "http://127.0.0.1:8000"],
     allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(GZipMiddleware, minimum_size=800)  # compression (FAST)
+
+log = logging.getLogger("portal"); logging.basicConfig(level=logging.INFO, format="%(message)s")
+@app.middleware("http")
+async def _headers_and_log(request: Request, call_next):
+    t0 = time.time(); resp = await call_next(request)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    path = request.url.path
+    if path in ("/api/courses", "/api/reviews") or path.startswith("/api/courses/"):
+        resp.headers["Cache-Control"] = "public, max-age=60"  # caching (FAST)
+    elif path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"  # private data never cached
+    log.info(json.dumps({"method": request.method, "path": path, "status": resp.status_code,
+                         "ms": round((time.time()-t0)*1000)}))  # structured log, no secrets
+    return resp
+
+def _page(limit: int, offset: int):
+    return max(1, min(limit, 500)), max(0, offset)  # pagination guard
 
 class _Row(dict):
     """dict row that also supports row[0] like sqlite3.Row."""
@@ -500,11 +521,12 @@ def enroll(slug: str, authorization: str | None = Header(None)):
     return {"status": e["status"], "message": msgs.get(e["status"], msgs["pending"])}
 
 @app.get("/api/admin/enrollments")
-def admin_enrollments(authorization: str | None = Header(None)):
-    require_admin(authorization)
+def admin_enrollments(limit: int = 100, offset: int = 0, authorization: str | None = Header(None)):
+    require_admin(authorization); limit, offset = _page(limit, offset)
     with db() as con:
         rows = con.execute("""SELECT e.id,e.status,e.created,u.name,u.email,c.title FROM enrollments e
-            JOIN users u ON u.id=e.user_id JOIN courses c ON c.id=e.course_id ORDER BY e.id DESC""").fetchall()
+            JOIN users u ON u.id=e.user_id JOIN courses c ON c.id=e.course_id ORDER BY e.id DESC LIMIT ? OFFSET ?""",
+            (limit, offset)).fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/admin/enrollments/{eid}")
@@ -583,12 +605,17 @@ def dashboard(authorization: str | None = Header(None)):
              WHERE p.user_id=? AND l.course_id=c.id AND p.done=1) done
             FROM enrollments e JOIN courses c ON c.id=e.course_id WHERE e.user_id=?""",
             (u["id"], u["id"])).fetchall()
+        # one lessons query for all courses (no N+1)
+        all_lessons = con.execute("""SELECT l.id,l.course_id,l.week,l.title,l.content_url,
+            COALESCE(p.done,0) done, p.updated
+            FROM lessons l LEFT JOIN progress p ON p.lesson_id=l.id AND p.user_id=?
+            WHERE l.course_id IN (SELECT course_id FROM enrollments WHERE user_id=?) ORDER BY l.id""",
+            (u["id"], u["id"])).fetchall()
+        by_course = {}
+        for l in all_lessons: by_course.setdefault(l["course_id"], []).append(l)
         courses_out = []
         for r in rows:
-            lessons = con.execute("""SELECT l.id,l.week,l.title,l.content_url,
-                COALESCE(p.done,0) done, p.updated
-                FROM lessons l LEFT JOIN progress p ON p.lesson_id=l.id AND p.user_id=?
-                WHERE l.course_id=? ORDER BY l.id""", (u["id"], r["cid"])).fetchall()
+            lessons = by_course.get(r["cid"], [])
             approved = r["status"] == "approved" or u["role"] == "admin"
             courses_out.append({
                 "slug": r["slug"], "title": r["title"], "weeks": r["weeks"],
@@ -662,9 +689,9 @@ def contact(data: Contact, request: Request):
     return {"ok": True, "message": "Message received. Zohaib will reply soon."}
 
 @app.get("/api/admin/messages")
-def admin_messages(authorization: str | None = Header(None)):
-    require_admin(authorization)
-    with db() as con: rows = con.execute("SELECT * FROM messages ORDER BY id DESC").fetchall()
+def admin_messages(limit: int = 100, offset: int = 0, authorization: str | None = Header(None)):
+    require_admin(authorization); limit, offset = _page(limit, offset)
+    with db() as con: rows = con.execute("SELECT * FROM messages ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/newsletter")
@@ -676,9 +703,10 @@ def newsletter(data: Newsletter, request: Request):
             else "This email is already subscribed."}
 
 @app.get("/api/reviews")
-def reviews():
+def reviews(limit: int = 50, offset: int = 0):
+    limit, offset = _page(limit, offset)
     with db() as con:
-        rows = con.execute("SELECT name,rating,body,created FROM reviews WHERE status='approved' ORDER BY id DESC").fetchall()
+        rows = con.execute("SELECT name,rating,body,created FROM reviews WHERE status='approved' ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/reviews")
@@ -691,9 +719,9 @@ def add_review(data: ReviewIn, request: Request, authorization: str | None = Hea
     return {"ok": True, "message": "Thanks! Your review will appear after approval."}
 
 @app.get("/api/admin/reviews")
-def admin_reviews(authorization: str | None = Header(None)):
-    require_admin(authorization)
-    with db() as con: rows=con.execute("SELECT * FROM reviews ORDER BY id DESC").fetchall()
+def admin_reviews(limit: int = 100, offset: int = 0, authorization: str | None = Header(None)):
+    require_admin(authorization); limit, offset = _page(limit, offset)
+    with db() as con: rows=con.execute("SELECT * FROM reviews ORDER BY id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/admin/reviews/{rid}")

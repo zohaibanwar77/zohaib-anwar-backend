@@ -58,3 +58,11 @@ Dockerfile; add the same env vars from `.env.example`.
   move to Postgres later. Back up `portal.db` regularly.
 - Lesson `content_url` values are empty until Zohaib adds Drive links per
   class; they are only exposed to approved students.
+
+## Database (permanent) + backups
+Set `DATABASE_URL` to the Neon Postgres connection string on Render; student
+data then survives redeploys. Without it the app falls back to local SQLite
+(tests/dev only). Neon free: 1 GB storage, 100 CU-hours/month, compute sleeps
+after 5 idle minutes and wakes automatically, 6-hour restore window.
+Weekly backup: `DATABASE_URL=... python scripts/backup_db.py` (needs pg_dump),
+store the file outside the repo.

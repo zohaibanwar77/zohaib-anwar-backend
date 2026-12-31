@@ -131,3 +131,14 @@ def test_unverified_signup_no_overwrite_and_code_lockout():
             assert c.post("/api/auth/verify",json={"email":"victim@example.com","code":"000000" if code2!="000000" else "111111"}).status_code in (400,429)
         assert c.post("/api/auth/verify",json={"email":"victim@example.com","code":code2}).status_code==429
     finally: _m.send_email=orig
+
+def test_security_cache_pagination_headers():
+    r = c.get("/api/courses")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert "max-age=60" in r.headers["cache-control"]
+    t = signup("hdr@example.com")
+    r = c.get("/api/me/dashboard", headers=auth(t))
+    assert r.headers["cache-control"] == "no-store"
+    assert isinstance(c.get("/api/reviews?limit=1&offset=0").json(), list)
+    at = admin_token()
+    assert isinstance(c.get("/api/admin/messages?limit=1", headers=auth(at)).json(), list)
