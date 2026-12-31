@@ -1,6 +1,9 @@
 # Zohaib Anwar — Student Portal Backend (VIP)
 
-FastAPI + SQLite backend for https://zohaibanwar77.github.io/ — student login,
+FastAPI + Postgres (Neon; SQLite fallback for tests/dev) backend for
+https://zohaibanwar77.github.io/ — live API:
+https://zohaib-anwar-backend.onrender.com — student signup with email
+verification, login,
 course enrollment with admin approval after payment verification, progress +
 certificate, contact form, newsletter, moderated reviews, and a live
 ShellHunt-Pro frontend scan demo. Payment details stay DM-only (Telegram
@@ -17,28 +20,17 @@ ADMIN_EMAIL=you@example.com ADMIN_PASSWORD=strong-password \
 ## Tests
 ```bash
 .venv/bin/pip install pytest httpx
-.venv/bin/python -m pytest tests -q   # 10 tests
+.venv/bin/python -m pytest tests -q   # 16 tests
 ```
 
-## Deploy free on Render (one-time, ~5 minutes)
-Only Zohaib can do the account signup step; everything else is prepared.
-1. Create a free account at https://render.com (sign in with GitHub).
-2. Push this `backend/` folder to a GitHub repo, including a copy of the
-   ShellHunt-Pro repo as `backend/ShellHunt-Pro/` (the Dockerfile copies it
-   in for the scan demo; set `SHELLHUNT_PATH` if you place it elsewhere).
-3. In Render: **New → Blueprint**, select the repo — `render.yaml` in this
-   folder configures the service automatically. Set `ADMIN_EMAIL` and
-   `ADMIN_PASSWORD` when prompted (`JWT_SECRET` is generated for you).
-4. Deploy. Render gives a URL like `https://zohaib-portal-api.onrender.com`.
-   Check `https://<your-url>/api/health` returns `{"status":"ok"}`.
-5. In `portfolio/index.html`, replace the one line
-   `const API_BASE = "https://api.zohaibanwar77.example";`
-   with your Render URL, then push the portfolio. The Student Portal, Free
-   Scan, Reviews, Contact and Newsletter sections go live instantly; until
-   then they show a professional "launching soon" message.
-
-Railway alternative: New Project → Deploy from GitHub repo → it detects the
-Dockerfile; add the same env vars from `.env.example`.
+## Deploy on Render (live)
+Live service: https://zohaib-anwar-backend.onrender.com (Render free tier,
+`render.yaml` Blueprint; health check: `/api/health` → `{"status":"ok"}`).
+Pushing to this repo's `main` branch redeploys automatically. The
+Dockerfile copies in the ShellHunt-Pro source under `shellhunt/` for the
+scan demo (set `SHELLHUNT_PATH` if you place it elsewhere). Required env
+vars are listed in `.env.example` (`ADMIN_EMAIL`, `ADMIN_PASSWORD`,
+`JWT_SECRET`, `DATABASE_URL`); secrets live only in Render, never in git.
 
 ## API summary
 - `POST /api/auth/signup|login`, `GET /api/me` — JWT auth, pbkdf2 passwords
@@ -53,9 +45,9 @@ Dockerfile; add the same env vars from `.env.example`.
   local IPs blocked on every redirect hop), rate-limited 5/min per IP
 
 ## Notes
-- SQLite file at `DATABASE_PATH` (default `./portal.db`); on Render free tier
-  the disk is ephemeral — for permanent data attach a persistent disk or
-  move to Postgres later. Back up `portal.db` regularly.
+- Production data lives in Neon Postgres via `DATABASE_URL` (see below), so
+  it survives Render redeploys. SQLite at `DATABASE_PATH` (default
+  `./portal.db`) is only the local tests/dev fallback.
 - Lesson `content_url` values are empty until Zohaib adds Drive links per
   class; they are only exposed to approved students.
 
