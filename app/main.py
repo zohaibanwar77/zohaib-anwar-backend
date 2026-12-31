@@ -165,7 +165,19 @@ def rate_limit(request: Request, bucket: str, limit: int, window: int = 60):
     if len(_hits[key]) >= limit: raise HTTPException(429, "Too many requests, try again shortly")
     _hits[key].append(now)
 
-class Signup(BaseModel): name: str = Field(min_length=2); email: EmailStr; password: str = Field(min_length=8)
+def password_error(pw: str):
+    """Strong password policy (Zohaib, 2026-12-31): 8-16 chars, upper, lower, number, special."""
+    missing = []
+    if not 8 <= len(pw) <= 16: missing.append("8–16 characters")
+    if not re.search(r"[A-Z]", pw): missing.append("one uppercase letter (A–Z)")
+    if not re.search(r"[a-z]", pw): missing.append("one lowercase letter (a–z)")
+    if not re.search(r"[0-9]", pw): missing.append("one number (0–9)")
+    if not re.search(r"[^A-Za-z0-9]", pw): missing.append("one special character (e.g. @ # $ !)")
+    return ("Password is too weak — it must have: " + ", ".join(missing) + ".") if missing else None
+def require_strong_password(pw: str):
+    err = password_error(pw)
+    if err: raise HTTPException(400, err)
+class Signup(BaseModel): name: str = Field(min_length=2); email: EmailStr; password: str = Field(min_length=1)
 class Login(BaseModel): email: EmailStr; password: str
 class Contact(BaseModel): name: str; email: EmailStr; subject: str = ""; body: str = Field(min_length=5)
 class Newsletter(BaseModel): email: EmailStr
@@ -174,14 +186,14 @@ class ScanIn(BaseModel): url: str
 class Approve(BaseModel): status: str  # approved | rejected
 class VerifyIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6)
 class EmailIn(BaseModel): email: EmailStr
-class ResetIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6); password: str = Field(min_length=8)
+class ResetIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6); password: str = Field(min_length=1)
 
 @app.get("/api/health")
 def health(): return {"status":"ok","service":"zohaib-portal","version":"1.0.0"}
 
 @app.post("/api/auth/signup")
 def signup(data: Signup, request: Request):
-    rate_limit(request, "auth", 20)
+    rate_limit(request, "auth", 20); require_strong_password(data.password)
     email=data.email.lower()
     with db() as con:
         existing=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
@@ -237,7 +249,7 @@ def forgot(data: EmailIn, request: Request):
 
 @app.post("/api/auth/reset")
 def reset_pw(data: ResetIn, request: Request):
-    rate_limit(request, "auth", 20); email=data.email.lower()
+    rate_limit(request, "auth", 20); require_strong_password(data.password); email=data.email.lower()
     with db() as con:
         u=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         if not u: raise HTTPException(404, "Account not found")
