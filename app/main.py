@@ -353,7 +353,7 @@ class ChangePwIn(BaseModel): current_password: str; new_password: str = Field(mi
 def health():
     return {"status":"ok","service":"zohaib-portal","version":"1.0.0",
             "database": "postgres" if IS_PG else "sqlite",
-            "mail":{"configured": email_configured()}}
+            "mail":{"configured": email_configured(), "last_error": LAST_MAIL_ERROR}}
 
 @app.post("/api/auth/signup")
 def signup(data: Signup, request: Request):
@@ -408,12 +408,15 @@ def resend(data: EmailIn, request: Request):
 @app.post("/api/auth/forgot")
 def forgot(data: EmailIn, request: Request):
     rate_limit(request, "resend", 5); email=data.email.lower()
-    code=None; uname=""
     with db() as con:
         u=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-        if u: code=issue_code(con, email, "reset"); uname=u["name"]
-    if code: mail_code(email, uname, code, "reset")
-    return {"message":"If this email is registered, a password reset code has been sent to it. Check inbox and spam folder."}
+        if not u:
+            raise HTTPException(404, "No account found with this email. Please sign up first, or check the email spelling.")
+        code=issue_code(con, email, "reset"); uname=u["name"]
+    sent=mail_code(email, uname, code, "reset")
+    if not sent:
+        raise HTTPException(502, "Reset code could not be emailed right now. Please try again in a minute, or contact Zohaib on Telegram @luffyempire77.")
+    return {"email_sent": True, "message":"Password reset code sent to "+email+". Check inbox and spam folder — it expires in 15 minutes."}
 
 @app.post("/api/auth/reset")
 def reset_pw(data: ResetIn, request: Request):
