@@ -104,26 +104,53 @@ def require_admin(authorization):
     return u
 
 
-# --- email (free routes: Gmail SMTP app-password OR Resend free tier) ---
+# --- email (Brevo HTTPS API first — Render free blocks SMTP; Resend/SMTP fallbacks) ---
 def email_configured():
-    return bool(os.getenv("RESEND_API_KEY") or (os.getenv("SMTP_USER") and os.getenv("SMTP_PASS")))
-def send_email(to, subject, body):
-    """Returns True if sent. Env: RESEND_API_KEY+MAIL_FROM, or SMTP_HOST/PORT/USER/PASS/FROM."""
-    sender=os.getenv("MAIL_FROM") or os.getenv("SMTP_USER") or "onboarding@resend.dev"
+    return bool(os.getenv("BREVO_API_KEY") or os.getenv("RESEND_API_KEY") or (os.getenv("SMTP_USER") and os.getenv("SMTP_PASS")))
+def _html_wrap(title, inner):
+    return (f'<div style="font-family:Segoe UI,Arial,sans-serif;background:#070b1a;padding:28px">'
+            f'<div style="max-width:520px;margin:auto;background:#0d1430;border:1px solid #23306b;border-radius:16px;padding:28px;color:#e8ecff">'
+            f'<div style="font-size:20px;font-weight:800">Zohaib<span style="color:#ff3b6b">.</span>Anwar</div>'
+            f'<h2 style="margin:18px 0 10px;font-size:20px">{title}</h2>{inner}'
+            f'<p style="color:#93a0c9;font-size:13px;margin-top:22px">— Zohaib Anwar, Networking &amp; Cybersecurity Expert<br>'
+            f'<a href="https://zohaibanwar77.github.io/" style="color:#4da3ff">zohaibanwar77.github.io</a></p></div></div>')
+def send_email(to, subject, body, html=None):
+    """Returns True if sent. Env: BREVO_API_KEY (first), RESEND_API_KEY, or SMTP_*; sender MAIL_FROM."""
+    sender=os.getenv("MAIL_FROM") or os.getenv("SMTP_USER") or "khattaksadam77@gmail.com"
+    brevo=os.getenv("BREVO_API_KEY")
+    if brevo:
+        try:
+            payload={"sender":{"name":"Zohaib Anwar","email":sender},"to":[{"email":to}],
+                     "subject":subject,"textContent":body}
+            if html: payload["htmlContent"]=html
+            req=urllib.request.Request("https://api.brevo.com/v3/smtp/email",
+                data=json.dumps(payload).encode(),
+                headers={"api-key":brevo,"accept":"application/json","Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=15) as r:
+                if 200 <= r.status < 300: return True
+        except Exception as e:
+            print("brevo email failed:", e)
     key=os.getenv("RESEND_API_KEY")
-    try:
-        if key:
+    if key:
+        try:
+            payload={"from":f"Zohaib Anwar <{sender}>","to":[to],"subject":subject,"text":body}
+            if html: payload["html"]=html
             req=urllib.request.Request("https://api.resend.com/emails",
-                data=json.dumps({"from":sender,"to":[to],"subject":subject,"text":body}).encode(),
+                data=json.dumps(payload).encode(),
                 headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
             urllib.request.urlopen(req,timeout=15); return True
-        if os.getenv("SMTP_USER") and os.getenv("SMTP_PASS"):
-            msg=EmailMessage(); msg["From"]=sender; msg["To"]=to; msg["Subject"]=subject; msg.set_content(body)
+        except Exception as e:
+            print("resend email failed:", e)
+    if os.getenv("SMTP_USER") and os.getenv("SMTP_PASS"):
+        try:
+            msg=EmailMessage(); msg["From"]=f"Zohaib Anwar <{sender}>"; msg["To"]=to; msg["Subject"]=subject
+            msg.set_content(body)
+            if html: msg.add_alternative(html, subtype="html")
             with smtplib.SMTP(os.getenv("SMTP_HOST","smtp.gmail.com"), int(os.getenv("SMTP_PORT","587")), timeout=15) as srv:
                 srv.starttls(); srv.login(os.getenv("SMTP_USER"), os.getenv("SMTP_PASS")); srv.send_message(msg)
             return True
-    except Exception as e:
-        print("email send failed:", e)
+        except Exception as e:
+            print("smtp email failed:", e)
     return False
 def issue_code(con, email, purpose):
     code=f"{secrets.randbelow(1000000):06d}"
@@ -149,12 +176,24 @@ def mail_code(email, name, code, purpose):
         subj="Reset your Zohaib Anwar portal password"
         body=(f"Assalam o Alaikum {name},\n\nYour password reset code is: {code}\n\n"
               f"Enter it on the website within 15 minutes. If you did not request this, ignore this email.\n\n— Zohaib Anwar")
-    return send_email(email, subj, body)
+    action="activate your account" if purpose=="verify" else "reset your password"
+    html=_html_wrap(subj,
+        f'<p>Assalam o Alaikum {name},</p><p>Use this code to {action}. It expires in 15 minutes.</p>'
+        f'<div style="font-size:34px;font-weight:800;letter-spacing:8px;text-align:center;background:#070b1a;'
+        f'border:1px solid #2b3a7d;border-radius:12px;padding:16px;margin:18px 0;color:#4da3ff">{code}</div>'
+        f'<p style="color:#93a0c9">If you did not request this, ignore this email — your account stays safe.</p>')
+    return send_email(email, subj, body, html)
 def welcome_email(email, name):
+    html=_html_wrap("Welcome to the Student Portal 🎓",
+        f'<p>Assalam o Alaikum {name},</p><p>Your student account is now <b>verified and active</b>.</p>'
+        f'<p>Login anytime to see your profile, enrolled courses and progress. Free courses are coming soon.</p>'
+        f'<p><a href="https://zohaibanwar77.github.io/#portal" style="display:inline-block;background:linear-gradient(90deg,#2563eb,#ff3b6b);'
+        f'color:#fff;text-decoration:none;font-weight:700;padding:12px 22px;border-radius:10px">Open My Dashboard</a></p>'
+        f'<p style="color:#93a0c9">Join the community: <a href="https://t.me/ethicalhackingnetworkinghub" style="color:#4da3ff">Ethical Hacking &amp; Networking Hub</a></p>')
     return send_email(email, "Welcome to Zohaib Anwar's Student Portal 🎓",
         f"Assalam o Alaikum {name},\n\nYour student account on zohaibanwar77.github.io is now verified and active.\n"
         f"You can login anytime to see your profile, enrolled courses and progress. Free courses are coming soon.\n\n"
-        f"Join the community: https://t.me/ethicalhackingnetworkinghub\n\n— Zohaib Anwar, Networking & Cybersecurity Expert")
+        f"Join the community: https://t.me/ethicalhackingnetworkinghub\n\n— Zohaib Anwar, Networking & Cybersecurity Expert", html)
 
 # --- rate limit (in-memory, per IP+bucket) ---
 _hits: dict = {}

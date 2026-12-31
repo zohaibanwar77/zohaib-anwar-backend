@@ -1,24 +1,37 @@
 import os, sys, tempfile
 os.environ["DATABASE_PATH"] = tempfile.mktemp(suffix=".db")
-os.environ["ADMIN_EMAIL"] = "admin@example.com"; os.environ["ADMIN_PASSWORD"] = "adminpass123"
+os.environ["ADMIN_EMAIL"] = "admin@example.com"; os.environ["ADMIN_PASSWORD"] = "Admin123!"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fastapi.testclient import TestClient
 from app.main import app, init_db
 init_db(); c = TestClient(app)
 def auth(t): return {"Authorization": f"Bearer {t}"}
 def signup(email="student@example.com"):
-    r = c.post("/api/auth/signup", json={"name":"Test Student","email":email,"password":"password123"})
-    assert r.status_code == 200, r.text; return r.json()["token"]
+    import re
+    from app import main as _m
+    sent = {}
+    orig = _m.send_email
+    _m.send_email = lambda to, subj, body, html=None: sent.update(body=body) or True
+    try:
+        r = c.post("/api/auth/signup", json={"name":"Test Student","email":email,"password":"Pass123!"})
+        assert r.status_code == 200, r.text
+        if r.json().get("needs_verification"):
+            code = re.search(r"\b(\d{6})\b", sent["body"]).group(1)
+            v = c.post("/api/auth/verify", json={"email": email, "code": code})
+            assert v.status_code == 200, v.text; return v.json()["token"]
+        return r.json()["token"]
+    finally:
+        _m.send_email = orig
 def admin_token():
-    r = c.post("/api/auth/login", json={"email":"admin@example.com","password":"adminpass123"})
+    r = c.post("/api/auth/login", json={"email":"admin@example.com","password":"Admin123!"})
     assert r.status_code == 200, r.text; return r.json()["token"]
 
 def test_health(): assert c.get("/api/health").json()["status"] == "ok"
 def test_signup_login_me():
     t = signup(); assert c.get("/api/me", headers=auth(t)).json()["email"] == "student@example.com"
-    assert c.post("/api/auth/login", json={"email":"student@example.com","password":"password123"}).status_code == 200
+    assert c.post("/api/auth/login", json={"email":"student@example.com","password":"Pass123!"}).status_code == 200
     assert c.post("/api/auth/login", json={"email":"student@example.com","password":"wrong"}).status_code == 401
-def test_duplicate_signup(): assert c.post("/api/auth/signup", json={"name":"X Y","email":"student@example.com","password":"password123"}).status_code == 409
+def test_duplicate_signup(): assert c.post("/api/auth/signup", json={"name":"X Y","email":"student@example.com","password":"Pass123!"}).status_code == 409
 def test_courses_seeded():
     rows = c.get("/api/courses").json(); assert rows[0]["slug"] == "ccna-complete" and rows[0]["price_usd"] == 50
     d = c.get("/api/courses/ccna-complete").json(); assert len(d["lessons"]) == 12 and d["enrolled"] is False
