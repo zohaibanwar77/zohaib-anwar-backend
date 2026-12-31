@@ -150,6 +150,10 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0")
         if "last_login" not in cols:
             con.execute("ALTER TABLE users ADD COLUMN last_login REAL")
+        if "avatar" not in cols:
+            con.execute("ALTER TABLE users ADD COLUMN avatar TEXT")
+        if "avatar_style" not in cols:
+            con.execute("ALTER TABLE users ADD COLUMN avatar_style TEXT")
         con.execute("INSERT OR IGNORE INTO courses(slug,title,price_usd,weeks,classes,hours,description) VALUES(?,?,?,?,?,?,?)",
             ("ccna-complete","CCNA Complete Course",50,"Week 1-4",12,"22+ Hours",
              "Basic to advance networking with practical labs, explained in Urdu/Hindi."))
@@ -348,6 +352,12 @@ class ResetIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_l
 class WatchIn(BaseModel): seconds: int = Field(default=0, ge=0, le=86400); completed: bool = False
 class ProfileIn(BaseModel): name: str = Field(min_length=2, max_length=80)
 class ChangePwIn(BaseModel): current_password: str; new_password: str = Field(min_length=1, max_length=64)
+class AvatarIn(BaseModel):
+    image: str | None = Field(default=None, max_length=400_000)  # data URL, client-side 256x256 compressed
+    style: str | None = Field(default=None, max_length=40)      # ready-made preset id
+AVATAR_STYLES = {"neon-blue","neon-red","purple","teal","gold","green",
+                 "icon-shield","icon-terminal","icon-network","icon-rocket","icon-star","icon-book"}
+AVATAR_MAX_BYTES = 180_000
 
 @app.get("/api/health")
 def health():
@@ -432,6 +442,8 @@ def reset_pw(data: ResetIn, request: Request):
 def user_json(u):
     return {"id":u["id"],"name":u["name"],"email":u["email"],"role":u["role"],
             "verified": bool(u["verified"]) if "verified" in u.keys() else True,
+            "avatar": u["avatar"] if "avatar" in u.keys() else None,
+            "avatar_style": u["avatar_style"] if "avatar_style" in u.keys() else None,
             "member_since": u["created"]}
 
 @app.post("/api/auth/login")
@@ -463,6 +475,43 @@ def update_profile(data: ProfileIn, authorization: str | None = Header(None)):
         con.execute("UPDATE users SET name=? WHERE id=?", (name, u["id"]))
         u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
     return {"user": user_json(u), "message": "Profile saved."}
+
+@app.put("/api/me/avatar")
+def set_avatar(data: AvatarIn, authorization: str | None = Header(None)):
+    u=current_user(authorization)
+    if data.style is not None:
+        if data.style not in AVATAR_STYLES:
+            raise HTTPException(400, "Unknown avatar style")
+        with db() as con:
+            con.execute("UPDATE users SET avatar=NULL, avatar_style=? WHERE id=?", (data.style, u["id"]))
+            u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+        return {"user": user_json(u), "message": "Avatar updated."}
+    img=(data.image or "").strip()
+    m=re.match(r"^data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=\s]+)$", img)
+    if not m:
+        raise HTTPException(400, "Please upload a JPG, PNG or WebP picture")
+    try: raw=base64.b64decode(m.group(2), validate=True)
+    except Exception: raise HTTPException(400, "Picture data is not valid")
+    if len(raw)>AVATAR_MAX_BYTES:
+        raise HTTPException(413, "Picture is too large — please choose a smaller picture")
+    kind=m.group(1)
+    magic_ok = (kind=="jpeg" and raw[:3]==b"\xff\xd8\xff") or \
+               (kind=="png" and raw[:8]==b"\x89PNG\r\n\x1a\n") or \
+               (kind=="webp" and raw[:4]==b"RIFF" and raw[8:12]==b"WEBP")
+    if not magic_ok:
+        raise HTTPException(400, "File is not a real "+kind.upper()+" picture")
+    with db() as con:
+        con.execute("UPDATE users SET avatar=?, avatar_style=NULL WHERE id=?", (img, u["id"]))
+        u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+    return {"user": user_json(u), "message": "Profile picture updated."}
+
+@app.delete("/api/me/avatar")
+def remove_avatar(authorization: str | None = Header(None)):
+    u=current_user(authorization)
+    with db() as con:
+        con.execute("UPDATE users SET avatar=NULL, avatar_style=NULL WHERE id=?", (u["id"],))
+        u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+    return {"user": user_json(u), "message": "Profile picture removed."}
 
 @app.post("/api/me/change-password")
 def change_password(data: ChangePwIn, authorization: str | None = Header(None)):

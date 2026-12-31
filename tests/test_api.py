@@ -142,3 +142,27 @@ def test_security_cache_pagination_headers():
     assert isinstance(c.get("/api/reviews?limit=1&offset=0").json(), list)
     at = admin_token()
     assert isinstance(c.get("/api/admin/messages?limit=1", headers=auth(at)).json(), list)
+
+def test_avatar_upload_style_remove_and_validation():
+    import base64
+    t = signup("avatar@example.com")
+    # 1x1 PNG
+    png = base64.b64encode(bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000a49444154789c6360000000020001e221bc330000000049454e44ae426082")).decode()
+    r = c.put("/api/me/avatar", headers=auth(t), json={"image": "data:image/png;base64," + png})
+    assert r.status_code == 200 and r.json()["user"]["avatar"].startswith("data:image/png"), r.text
+    assert c.get("/api/me/dashboard", headers=auth(t)).json()["user"]["avatar"]
+    # wrong file type / fake image rejected
+    assert c.put("/api/me/avatar", headers=auth(t), json={"image": "data:image/png;base64," + base64.b64encode(b"not an image").decode()}).status_code == 400
+    assert c.put("/api/me/avatar", headers=auth(t), json={"image": "data:text/plain;base64,aGk="}).status_code == 400
+    # too large rejected (valid PNG magic + padding > 180KB)
+    big = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 200_000).decode()
+    assert c.put("/api/me/avatar", headers=auth(t), json={"image": "data:image/png;base64," + big}).status_code == 413
+    # ready-made style, then remove
+    r = c.put("/api/me/avatar", headers=auth(t), json={"style": "icon-shield"})
+    assert r.status_code == 200 and r.json()["user"]["avatar_style"] == "icon-shield" and not r.json()["user"]["avatar"]
+    assert c.put("/api/me/avatar", headers=auth(t), json={"style": "hacker"}).status_code == 400
+    r = c.delete("/api/me/avatar", headers=auth(t))
+    assert r.status_code == 200 and not r.json()["user"]["avatar"] and not r.json()["user"]["avatar_style"]
+    assert c.put("/api/me/avatar", json={"style": "neon-blue"}).status_code == 401
