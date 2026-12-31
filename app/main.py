@@ -105,8 +105,12 @@ def require_admin(authorization):
 
 
 # --- email (Brevo HTTPS API first — Render free blocks SMTP; Resend/SMTP fallbacks) ---
+LAST_MAIL_ERROR = None  # safe diagnostic: provider + HTTP status/body, never any key
+def _env(name):
+    v = os.getenv(name)
+    return v.strip() if v and v.strip() else None
 def email_configured():
-    return bool(os.getenv("BREVO_API_KEY") or os.getenv("RESEND_API_KEY") or (os.getenv("SMTP_USER") and os.getenv("SMTP_PASS")))
+    return bool(_env("BREVO_API_KEY") or _env("RESEND_API_KEY") or (_env("SMTP_USER") and _env("SMTP_PASS")))
 def _html_wrap(title, inner):
     return (f'<div style="font-family:Segoe UI,Arial,sans-serif;background:#070b1a;padding:28px">'
             f'<div style="max-width:520px;margin:auto;background:#0d1430;border:1px solid #23306b;border-radius:16px;padding:28px;color:#e8ecff">'
@@ -116,8 +120,9 @@ def _html_wrap(title, inner):
             f'<a href="https://zohaibanwar77.github.io/" style="color:#4da3ff">zohaibanwar77.github.io</a></p></div></div>')
 def send_email(to, subject, body, html=None):
     """Returns True if sent. Env: BREVO_API_KEY (first), RESEND_API_KEY, or SMTP_*; sender MAIL_FROM."""
-    sender=os.getenv("MAIL_FROM") or os.getenv("SMTP_USER") or "khattaksadam77@gmail.com"
-    brevo=os.getenv("BREVO_API_KEY")
+    global LAST_MAIL_ERROR
+    sender=_env("MAIL_FROM") or _env("SMTP_USER") or "khattaksadam77@gmail.com"
+    brevo=_env("BREVO_API_KEY")
     if brevo:
         try:
             payload={"sender":{"name":"Zohaib Anwar","email":sender},"to":[{"email":to}],
@@ -127,10 +132,17 @@ def send_email(to, subject, body, html=None):
                 data=json.dumps(payload).encode(),
                 headers={"api-key":brevo,"accept":"application/json","Content-Type":"application/json"})
             with urllib.request.urlopen(req,timeout=15) as r:
-                if 200 <= r.status < 300: return True
+                if 200 <= r.status < 300:
+                    LAST_MAIL_ERROR=None; return True
+                LAST_MAIL_ERROR=f"brevo HTTP {r.status}"
+        except urllib.error.HTTPError as e:
+            detail=e.read(1000).decode("utf-8","ignore")
+            LAST_MAIL_ERROR=f"brevo HTTP {e.code}: {detail}"
+            print("brevo email failed:", LAST_MAIL_ERROR, flush=True)
         except Exception as e:
-            print("brevo email failed:", e)
-    key=os.getenv("RESEND_API_KEY")
+            LAST_MAIL_ERROR=f"brevo {type(e).__name__}: {e}"
+            print("brevo email failed:", LAST_MAIL_ERROR, flush=True)
+    key=_env("RESEND_API_KEY")
     if key:
         try:
             payload={"from":f"Zohaib Anwar <{sender}>","to":[to],"subject":subject,"text":body}
@@ -228,7 +240,11 @@ class EmailIn(BaseModel): email: EmailStr
 class ResetIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6); password: str = Field(min_length=1)
 
 @app.get("/api/health")
-def health(): return {"status":"ok","service":"zohaib-portal","version":"1.0.0"}
+def health():
+    return {"status":"ok","service":"zohaib-portal","version":"1.0.0",
+            "mail":{"brevo_configured": bool(_env("BREVO_API_KEY")),
+                    "sender": _env("MAIL_FROM") or _env("SMTP_USER") or "khattaksadam77@gmail.com",
+                    "last_error": LAST_MAIL_ERROR}}
 
 @app.post("/api/auth/signup")
 def signup(data: Signup, request: Request):
