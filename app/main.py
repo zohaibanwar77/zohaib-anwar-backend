@@ -13,6 +13,8 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 
 DB_PATH = os.getenv("DATABASE_PATH", str(Path(__file__).resolve().parent.parent / "portal.db"))
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+IS_PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))
 SECRET = os.getenv("JWT_SECRET", "dev-only-change-me-in-production")
 TOKEN_TTL = 7 * 24 * 3600
 SHELLHUNT_PATH = os.getenv("SHELLHUNT_PATH", str(Path(__file__).resolve().parents[2] / "github" / "ShellHunt-Pro-v57"))
@@ -23,11 +25,77 @@ app.add_middleware(CORSMiddleware, allow_origins=[
     "https://zohaibanwar77.github.io", "http://localhost:8000", "http://127.0.0.1:8000"],
     allow_methods=["*"], allow_headers=["*"])
 
+class _Row(dict):
+    """dict row that also supports row[0] like sqlite3.Row."""
+    def __getitem__(self, k):
+        if isinstance(k, int): return list(self.values())[k]
+        return super().__getitem__(k)
+
+class _Result:
+    def __init__(self, rows, rowcount=0, lastrowid=None):
+        self._rows, self.rowcount, self.lastrowid = rows, rowcount, lastrowid
+    def fetchone(self): return self._rows[0] if self._rows else None
+    def fetchall(self): return self._rows
+    def __iter__(self): return iter(self._rows)
+
+class _PG:
+    """Thin Postgres wrapper so the existing sqlite-style queries run unchanged
+    on Neon/Supabase Postgres when DATABASE_URL is set (permanent student data).
+    Local tests keep using SQLite when DATABASE_URL is absent."""
+    def __init__(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        url = DATABASE_URL
+        if "sslmode=" not in url:
+            url += ("&" if "?" in url else "?") + "sslmode=require"
+        self.con = psycopg.connect(url, row_factory=dict_row, connect_timeout=15)
+    def _translate(self, sql):
+        s = sql.strip()
+        m = re.match(r"PRAGMA table_info\((\w+)\)", s, re.I)
+        if m:
+            return ("SELECT ordinal_position, column_name FROM information_schema.columns "
+                    f"WHERE table_name='{m.group(1)}' ORDER BY ordinal_position"), False
+        returning = False
+        if re.match(r"INSERT OR IGNORE INTO", s, re.I):
+            s = re.sub(r"INSERT OR IGNORE INTO", "INSERT INTO", s, flags=re.I) + " ON CONFLICT DO NOTHING"
+        elif re.match(r"INSERT OR REPLACE INTO progress", s, re.I):
+            s = re.sub(r"INSERT OR REPLACE INTO", "INSERT INTO", s, flags=re.I) + \
+                " ON CONFLICT(user_id,lesson_id) DO UPDATE SET done=EXCLUDED.done, updated=EXCLUDED.updated"
+        elif re.match(r"INSERT INTO", s, re.I):
+            s += " RETURNING id"; returning = True
+        s = re.sub(r"ADD COLUMN (?!IF NOT EXISTS)", "ADD COLUMN IF NOT EXISTS ", s, flags=re.I)
+        return s.replace("?", "%s"), returning
+    def execute(self, sql, params=()):
+        s, returning = self._translate(sql)
+        cur = self.con.execute(s, params)
+        rows = []
+        if cur.description:
+            rows = [_Row(r) for r in cur.fetchall()]
+        lastrowid = rows[0]["id"] if returning and rows else None
+        return _Result(rows, cur.rowcount, lastrowid)
+    def executemany(self, sql, seq):
+        s, _ = self._translate(sql)
+        with self.con.cursor() as cur: cur.executemany(s, list(seq))
+        return _Result([])
+    def executescript(self, script):
+        s = script.replace("INTEGER PRIMARY KEY", "SERIAL PRIMARY KEY").replace(" REAL", " DOUBLE PRECISION")
+        for stmt in s.split(";"):
+            if stmt.strip(): self.con.execute(stmt)
+    def commit(self): self.con.commit()
+    def rollback(self): self.con.rollback()
+    def close(self): self.con.close()
+
 @contextmanager
 def db():
-    con = sqlite3.connect(DB_PATH); con.row_factory = sqlite3.Row
-    try: yield con; con.commit()
-    finally: con.close()
+    if IS_PG:
+        con = _PG()
+        try: yield con; con.commit()
+        except Exception: con.rollback(); raise
+        finally: con.close()
+    else:
+        con = sqlite3.connect(DB_PATH); con.row_factory = sqlite3.Row
+        try: yield con; con.commit()
+        finally: con.close()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, pw TEXT, role TEXT DEFAULT 'student', created REAL);
@@ -263,6 +331,7 @@ class ChangePwIn(BaseModel): current_password: str; new_password: str = Field(mi
 @app.get("/api/health")
 def health():
     return {"status":"ok","service":"zohaib-portal","version":"1.0.0",
+            "database": "postgres" if IS_PG else "sqlite",
             "mail":{"configured": email_configured()}}
 
 @app.post("/api/auth/signup")
