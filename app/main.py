@@ -41,12 +41,12 @@ CREATE TABLE IF NOT EXISTS auth_codes(id INTEGER PRIMARY KEY, email TEXT, purpos
 CREATE TABLE IF NOT EXISTS watch_log(id INTEGER PRIMARY KEY, user_id INTEGER, lesson_id INTEGER, day TEXT, seconds INTEGER DEFAULT 0, completed INTEGER DEFAULT 0, created REAL);
 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, rating INTEGER, body TEXT, status TEXT DEFAULT 'pending', created REAL);
 """
-CCNA_LESSONS = [("Week 1","Class 1 — Networking & CEH Introduction"),("Week 1","Class 2 — Network Fundamentals"),
-("Week 1","Class 3 — IP Addressing & Subnetting"),("Week 2","Class 4 — Switching Basics"),
-("Week 2","Class 5 — VLANs & Trunking"),("Week 2","Class 6 — Routing Fundamentals"),
-("Week 3","Class 7 — Static & Dynamic Routing"),("Week 3","Class 8 — OSPF Single Area"),
-("Week 3","Class 9 — ACLs & NAT"),("Week 4","Class 10 — OSPF Areas"),
-("Week 4","Class 11 — Route Redistribution + VLAN"),("Week 4","Class 12 — Switching Lab + SVI")]
+CCNA_LESSONS = [("Week 1","Class 1 — Introduction"),("Week 1","Class 2 — Course Explanation"),
+("Week 2","Class 1 — TCP vs UDP, Protocols and Port Numbers"),("Week 2","Class 2 — MAC and IP Addressing, APIPA and Subnet Mask"),
+("Week 2","Class 3 — Binary Conversion, Network ID and Routing Table"),("Week 2","Class 4 — Server Hardware and EVE-NG Lab Setup"),
+("Week 3","Class 1 — EVE-NG Cisco IOS Images and Lab Topology Setup"),("Week 3","Class 2 — Routing Protocols, Router Ports and CLI Modes Lab"),
+("Week 3","Class 3 — RIP Routing Lab and Route Verification"),("Week 4","Class 1 — OSPF Areas and Routing Algorithms"),
+("Week 4","Class 2 — Route Redistribution Lab and VLAN Introduction"),("Week 4","Class 3 — Switching Lab, VLANs and SVI Configuration")]
 
 def init_db():
     with db() as con:
@@ -57,13 +57,21 @@ def init_db():
         cols=[r[1] for r in con.execute("PRAGMA table_info(users)")]
         if "verified" not in cols:
             con.execute("ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 1")
+        if "token_version" not in cols:
+            con.execute("ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 0")
+        if "last_login" not in cols:
+            con.execute("ALTER TABLE users ADD COLUMN last_login REAL")
         con.execute("INSERT OR IGNORE INTO courses(slug,title,price_usd,weeks,classes,hours,description) VALUES(?,?,?,?,?,?,?)",
             ("ccna-complete","CCNA Complete Course",50,"Week 1-4",12,"22+ Hours",
              "Basic to advance networking with practical labs, explained in Urdu/Hindi."))
         cid = con.execute("SELECT id FROM courses WHERE slug='ccna-complete'").fetchone()[0]
-        if not con.execute("SELECT 1 FROM lessons WHERE course_id=?", (cid,)).fetchone():
+        existing=con.execute("SELECT id FROM lessons WHERE course_id=? ORDER BY id",(cid,)).fetchall()
+        if not existing:
             con.executemany("INSERT INTO lessons(course_id,week,title) VALUES(?,?,?)",
                             [(cid,w,t) for w,t in CCNA_LESSONS])
+        else:  # keep dashboard titles in sync with website curriculum
+            for row,(w,t) in zip(existing,CCNA_LESSONS):
+                con.execute("UPDATE lessons SET week=?,title=? WHERE id=?",(w,t,row[0]))
         ae, ap = os.getenv("ADMIN_EMAIL"), os.getenv("ADMIN_PASSWORD")
         if ae and ap and not con.execute("SELECT 1 FROM users WHERE email=?", (ae.lower(),)).fetchone():
             con.execute("INSERT INTO users(name,email,pw,role,created) VALUES(?,?,?,?,?)",
@@ -84,7 +92,8 @@ def check_pw(pw: str, stored: str) -> bool:
 def _b64(b: bytes) -> str: return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 def make_token(user) -> str:
     head = _b64(json.dumps({"alg":"HS256","typ":"JWT"}).encode())
-    body = _b64(json.dumps({"sub":user["id"],"email":user["email"],"role":user["role"],
+    tv = user["token_version"] if "token_version" in user.keys() and user["token_version"] else 0
+    body = _b64(json.dumps({"sub":user["id"],"email":user["email"],"role":user["role"],"tv":tv,
                             "exp":int(time.time())+TOKEN_TTL}).encode())
     sig = _b64(hmac.new(SECRET.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest())
     return f"{head}.{body}.{sig}"
@@ -101,6 +110,8 @@ def current_user(authorization: str | None):
     with db() as con:
         u = con.execute("SELECT * FROM users WHERE id=?", (payload["sub"],)).fetchone()
     if not u: raise HTTPException(401, "User not found")
+    if ("token_version" in u.keys() and (u["token_version"] or 0) != payload.get("tv",0)):
+        raise HTTPException(401, "Session expired, please login again")
     return u
 def require_admin(authorization):
     u = current_user(authorization)
@@ -172,15 +183,17 @@ def issue_code(con, email, purpose):
     code=f"{secrets.randbelow(1000000):06d}"
     con.execute("DELETE FROM auth_codes WHERE email=? AND purpose=?", (email,purpose))
     con.execute("INSERT INTO auth_codes(email,purpose,code_hash,expires,created) VALUES(?,?,?,?,?)",
-        (email,purpose,hashlib.sha256(code.encode()).hexdigest(),time.time()+900,time.time()))
+        (email,purpose,hmac.new(SECRET.encode(),code.encode(),hashlib.sha256).hexdigest(),time.time()+900,time.time()))
     return code
 def check_code(con, email, purpose, code):
     row=con.execute("SELECT * FROM auth_codes WHERE email=? AND purpose=?", (email,purpose)).fetchone()
     if not row or row["expires"]<time.time(): raise HTTPException(400,"Code expired, request a new one")
     if row["attempts"]>=5: raise HTTPException(429,"Too many attempts, request a new code")
     con.execute("UPDATE auth_codes SET attempts=attempts+1 WHERE id=?", (row["id"],))
-    if not hmac.compare_digest(hashlib.sha256(code.strip().encode()).hexdigest(), row["code_hash"]):
-        raise HTTPException(400,"Incorrect code, check your email and try again")
+    con.commit()  # attempts must survive the error below (brute-force lockout)
+    if not hmac.compare_digest(hmac.new(SECRET.encode(),code.strip().encode(),hashlib.sha256).hexdigest(), row["code_hash"]):
+        left=max(0,5-(row["attempts"]+1))
+        raise HTTPException(400,f"Incorrect code, check your email and try again. {left} attempt(s) left.")
     con.execute("DELETE FROM auth_codes WHERE id=?", (row["id"],))
 def mail_code(email, name, code, purpose):
     if purpose=="verify":
@@ -214,7 +227,8 @@ def welcome_email(email, name):
 # --- rate limit (in-memory, per IP+bucket) ---
 _hits: dict = {}
 def rate_limit(request: Request, bucket: str, limit: int, window: int = 60):
-    ip = request.client.host if request.client else "?"
+    fwd = request.headers.get("x-forwarded-for","").split(",")[0].strip()
+    ip = fwd or (request.client.host if request.client else "?")
     key, now = (ip, bucket), time.time()
     _hits[key] = [t for t in _hits.get(key, []) if now - t < window]
     if len(_hits[key]) >= limit: raise HTTPException(429, "Too many requests, try again shortly")
@@ -232,42 +246,46 @@ def password_error(pw: str):
 def require_strong_password(pw: str):
     err = password_error(pw)
     if err: raise HTTPException(400, err)
-class Signup(BaseModel): name: str = Field(min_length=2); email: EmailStr; password: str = Field(min_length=1)
+class Signup(BaseModel): name: str = Field(min_length=2, max_length=80); email: EmailStr; password: str = Field(min_length=1, max_length=64)
 class Login(BaseModel): email: EmailStr; password: str
-class Contact(BaseModel): name: str; email: EmailStr; subject: str = ""; body: str = Field(min_length=5)
+class Contact(BaseModel): name: str = Field(min_length=1, max_length=80); email: EmailStr; subject: str = Field(default="", max_length=150); body: str = Field(min_length=5, max_length=3000)
 class Newsletter(BaseModel): email: EmailStr
-class ReviewIn(BaseModel): rating: int = Field(ge=1, le=5); body: str = Field(min_length=3)
-class ScanIn(BaseModel): url: str
+class ReviewIn(BaseModel): rating: int = Field(ge=1, le=5); body: str = Field(min_length=3, max_length=1000)
+class ScanIn(BaseModel): url: str = Field(min_length=3, max_length=500)
 class Approve(BaseModel): status: str  # approved | rejected
 class VerifyIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6)
 class EmailIn(BaseModel): email: EmailStr
 class ResetIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6); password: str = Field(min_length=1)
 class WatchIn(BaseModel): seconds: int = Field(default=0, ge=0, le=86400); completed: bool = False
+class ProfileIn(BaseModel): name: str = Field(min_length=2, max_length=80)
+class ChangePwIn(BaseModel): current_password: str; new_password: str = Field(min_length=1, max_length=64)
 
 @app.get("/api/health")
 def health():
     return {"status":"ok","service":"zohaib-portal","version":"1.0.0",
-            "mail":{"brevo_configured": bool(_env("BREVO_API_KEY")),
-                    "sender": _env("MAIL_FROM") or _env("SMTP_USER") or "khattaksadam77@gmail.com",
-                    "last_error": LAST_MAIL_ERROR}}
+            "mail":{"configured": email_configured()}}
 
 @app.post("/api/auth/signup")
 def signup(data: Signup, request: Request):
     rate_limit(request, "signup", 20); require_strong_password(data.password)
-    email=data.email.lower()
+    email=data.email.lower(); name=data.name.strip()
+    if len(name)<2: raise HTTPException(400, "Please enter your full name")
     with db() as con:
         existing=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         if existing and existing["verified"]:
             raise HTTPException(409, "Email already registered, please login")
         if existing:
-            con.execute("UPDATE users SET name=?, pw=? WHERE id=?", (data.name, hash_pw(data.password), existing["id"]))
-            u=con.execute("SELECT * FROM users WHERE id=?", (existing["id"],)).fetchone()
+            # Never overwrite an unverified account: only the email owner (code) can activate it.
+            code=issue_code(con, email, "verify"); name=existing["name"]
+            sent=mail_code(email, name, code, "verify")
+            return {"needs_verification": True, "email": email, "email_sent": sent,
+                    "message": "This email already has an account waiting for verification. A new code was sent to "+email+" — enter it below. If you forgot the password, use Forgot password after verifying."}
         else:
             cur=con.execute("INSERT INTO users(name,email,pw,created,verified) VALUES(?,?,?,?,0)",
-                              (data.name, email, hash_pw(data.password), time.time()))
+                              (name, email, hash_pw(data.password), time.time()))
             u=con.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
         code=issue_code(con, email, "verify")
-    sent=mail_code(email, data.name, code, "verify")
+    sent=mail_code(email, name, code, "verify")
     return {"needs_verification": True, "email": email, "email_sent": sent,
             "message": ("Verification code sent to "+email+". Enter it below to activate your account." if sent
                         else "Account created. Email service is being set up — contact Zohaib on Telegram @luffyempire77 to activate.")}
@@ -300,12 +318,12 @@ def resend(data: EmailIn, request: Request):
 @app.post("/api/auth/forgot")
 def forgot(data: EmailIn, request: Request):
     rate_limit(request, "resend", 5); email=data.email.lower()
+    code=None; uname=""
     with db() as con:
         u=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-        if u:
-            code=issue_code(con, email, "reset")
-            mail_code(email, u["name"], code, "reset")
-    return {"message":"If this email is registered, a password reset code has been sent to it."}
+        if u: code=issue_code(con, email, "reset"); uname=u["name"]
+    if code: mail_code(email, uname, code, "reset")
+    return {"message":"If this email is registered, a password reset code has been sent to it. Check inbox and spam folder."}
 
 @app.post("/api/auth/reset")
 def reset_pw(data: ResetIn, request: Request):
@@ -314,7 +332,7 @@ def reset_pw(data: ResetIn, request: Request):
         u=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         if not u: raise HTTPException(404, "Account not found")
         check_code(con, email, "reset", data.code)
-        con.execute("UPDATE users SET pw=?, verified=1 WHERE id=?", (hash_pw(data.password), u["id"]))
+        con.execute("UPDATE users SET pw=?, verified=1, token_version=COALESCE(token_version,0)+1 WHERE id=?", (hash_pw(data.password), u["id"]))
         u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
     return {"requires_login": True, "message":"Password updated, "+u["name"]+". Please login with your new password."}
 
@@ -328,16 +346,51 @@ def login(data: Login, request: Request):
     rate_limit(request, "login", 30)
     with db() as con:
         u=con.execute("SELECT * FROM users WHERE email=?", (data.email.lower(),)).fetchone()
-    if not u or not check_pw(data.password, u["pw"]):
+    if not u:
+        check_pw(data.password, hash_pw("dummy-password-for-timing"))
+        raise HTTPException(401, "Invalid email or password")
+    if not check_pw(data.password, u["pw"]):
         raise HTTPException(401, "Invalid email or password")
     if "verified" in u.keys() and not u["verified"]:
         raise HTTPException(403, "Please verify your email first — enter the code sent to "+u["email"])
+    with db() as con:
+        con.execute("UPDATE users SET last_login=? WHERE id=?", (time.time(), u["id"]))
     return {"token": make_token(u), "user": user_json(u)}
 
 @app.get("/api/me")
 def me(authorization: str | None = Header(None)):
     u = current_user(authorization)
     return user_json(u)
+
+@app.patch("/api/me")
+def update_profile(data: ProfileIn, authorization: str | None = Header(None)):
+    u=current_user(authorization); name=data.name.strip()
+    if len(name)<2: raise HTTPException(400, "Please enter your full name")
+    with db() as con:
+        con.execute("UPDATE users SET name=? WHERE id=?", (name, u["id"]))
+        u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+    return {"user": user_json(u), "message": "Profile saved."}
+
+@app.post("/api/me/change-password")
+def change_password(data: ChangePwIn, authorization: str | None = Header(None)):
+    u=current_user(authorization)
+    if not check_pw(data.current_password, u["pw"]):
+        raise HTTPException(401, "Current password is incorrect")
+    require_strong_password(data.new_password)
+    if data.new_password==data.current_password:
+        raise HTTPException(400, "New password must be different from current password")
+    with db() as con:
+        con.execute("UPDATE users SET pw=?, token_version=COALESCE(token_version,0)+1 WHERE id=?",
+                    (hash_pw(data.new_password), u["id"]))
+        u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+    return {"token": make_token(u), "message": "Password changed. Other devices have been logged out."}
+
+@app.post("/api/me/logout-all")
+def logout_all(authorization: str | None = Header(None)):
+    u=current_user(authorization)
+    with db() as con:
+        con.execute("UPDATE users SET token_version=COALESCE(token_version,0)+1 WHERE id=?", (u["id"],))
+    return {"message": "Logged out from all devices."}
 
 @app.get("/api/courses")
 def courses():
@@ -367,11 +420,15 @@ def enroll(slug: str, authorization: str | None = Header(None)):
     with db() as con:
         c = con.execute("SELECT * FROM courses WHERE slug=?", (slug,)).fetchone()
         if not c: raise HTTPException(404, "Course not found")
-        con.execute("INSERT OR IGNORE INTO enrollments(user_id,course_id,created) VALUES(?,?,?)",
-                    (u["id"], c["id"], time.time()))
+        e = con.execute("SELECT * FROM enrollments WHERE user_id=? AND course_id=?", (u["id"], c["id"])).fetchone()
+        if e and e["status"]=="rejected":
+            con.execute("UPDATE enrollments SET status='pending', created=? WHERE id=?", (time.time(), e["id"]))
+        elif not e:
+            con.execute("INSERT INTO enrollments(user_id,course_id,created) VALUES(?,?,?)", (u["id"], c["id"], time.time()))
         e = con.execute("SELECT status FROM enrollments WHERE user_id=? AND course_id=?", (u["id"], c["id"])).fetchone()
-    return {"status": e["status"],
-            "message": "Request received. Contact Zohaib on Telegram @luffyempire77 for payment details (shared in DM only). Access unlocks after payment verification."}
+    msgs={"approved":"You already have access to this course — open My Courses in your dashboard.",
+          "pending":"Request received — payment verification pending. Contact Zohaib on Telegram @luffyempire77 for payment details (shared in DM only) and send the payment screenshot with your email. Access unlocks after verification."}
+    return {"status": e["status"], "message": msgs.get(e["status"], msgs["pending"])}
 
 @app.get("/api/admin/enrollments")
 def admin_enrollments(authorization: str | None = Header(None)):
@@ -388,6 +445,14 @@ def admin_decide(eid: int, data: Approve, authorization: str | None = Header(Non
     with db() as con:
         cur = con.execute("UPDATE enrollments SET status=? WHERE id=?", (data.status, eid))
         if not cur.rowcount: raise HTTPException(404, "Enrollment not found")
+        row = con.execute("""SELECT u.name,u.email,c.title FROM enrollments e JOIN users u ON u.id=e.user_id
+            JOIN courses c ON c.id=e.course_id WHERE e.id=?""",(eid,)).fetchone()
+    if row and data.status=="approved":
+        html=_html_wrap("Course access activated 🎉",
+            f"<p>Assalam o Alaikum {row['name']},</p><p>Your payment is verified and <b>{row['title']}</b> is now unlocked in your student dashboard.</p>"
+            '<p><a href="https://zohaibanwar77.github.io/#portal" style="display:inline-block;background:linear-gradient(90deg,#2563eb,#ff3b6b);color:#fff;text-decoration:none;font-weight:700;padding:12px 22px;border-radius:10px">Open My Courses</a></p>')
+        send_email(row["email"], "Your course access is activated — "+row["title"],
+                   f"Assalam o Alaikum {row['name']},\n\nYour payment is verified and {row['title']} is now unlocked.\nLogin: https://zohaibanwar77.github.io/#portal\n\n— Zohaib Anwar", html)
     return {"id": eid, "status": data.status}
 
 def _lesson_access(con, u, lesson_id):
@@ -428,6 +493,14 @@ def watch_lesson(lesson_id: int, data: WatchIn, authorization: str | None = Head
         _record_watch(con, u, lesson_id, data.seconds, data.completed)
     return {"lesson_id": lesson_id, "seconds_saved": data.seconds, "completed": data.completed, "saved": True}
 
+@app.post("/api/lessons/{lesson_id}/uncomplete")
+def uncomplete_lesson(lesson_id: int, authorization: str | None = Header(None)):
+    u = current_user(authorization)
+    with db() as con:
+        _lesson_access(con, u, lesson_id)
+        con.execute("DELETE FROM progress WHERE user_id=? AND lesson_id=?", (u["id"], lesson_id))
+    return {"lesson_id": lesson_id, "done": False, "saved": True}
+
 @app.get("/api/me/dashboard")
 def dashboard(authorization: str | None = Header(None)):
     import datetime
@@ -466,7 +539,21 @@ def dashboard(authorization: str | None = Header(None)):
                           "lessons_completed": w["completed"], "lessons_touched": w["lessons"]})
         totals = con.execute("""SELECT COALESCE(SUM(seconds),0) secs, COALESCE(SUM(completed),0) completed
             FROM watch_log WHERE user_id=?""", (u["id"],)).fetchone()
-    return {"user": user_json(u), "courses": courses_out,
+    cont=None
+    for c in courses_out:
+        if c["status"]=="approved" and c["percent"]<100:
+            nxt=next((l for l in c["lessons"] if not l["done"]), None)
+            if nxt: cont={"course_title":c["title"],"slug":c["slug"],"percent":c["percent"],
+                          "next_lesson":nxt["title"],"next_week":nxt["week"]}; break
+    streak=0
+    for r in reversed(daily):
+        if r["lessons_completed"] or r["watch_seconds"]: streak+=1
+        elif r is daily[-1]: continue
+        else: break
+    return {"user": user_json(u), "courses": courses_out, "continue_learning": cont,
+            "streak_days": streak,
+            "announcements": ["Free courses are coming soon — they will appear in My Courses automatically.",
+                              "Daily videos on TikTok @hacknet.hub and updates in the Telegram channel Ethical Hacking & Networking Hub."],
             "daily_activity": daily, "today": daily[-1],
             "totals": {"watch_seconds": totals["secs"],
                        "watch_minutes": round(totals["secs"]/60, 1),
@@ -482,12 +569,18 @@ def certificate(slug: str, authorization: str | None = Header(None)):
         done = con.execute("""SELECT COUNT(*) n FROM progress p JOIN lessons l ON l.id=p.lesson_id
             WHERE p.user_id=? AND l.course_id=? AND p.done=1""", (u["id"], c["id"])).fetchone()["n"]
     if done < total: raise HTTPException(403, f"Course not complete yet ({done}/{total} classes)")
-    return f"""<html><body style="font-family:Georgia,serif;background:#050814;color:#e8eef8;text-align:center;padding:60px">
+    import html as _h, datetime
+    cert_id=hmac.new(SECRET.encode(), f"cert:{u['id']}:{slug}".encode(), hashlib.sha256).hexdigest()[:12].upper()
+    issued=datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5))).strftime("%d %b %Y")
+    return f"""<html><head><title>Certificate — {_h.escape(u['name'])}</title></head><body style="font-family:Georgia,serif;background:#050814;color:#e8eef8;text-align:center;padding:60px">
     <div style="border:3px solid #38bdf8;border-radius:20px;padding:50px;max-width:760px;margin:auto;background:#0a1024">
     <h1 style="color:#fb2c5d">Certificate of Completion</h1><p>This is to certify that</p>
-    <h2 style="font-size:40px">{u['name']}</h2><p>has successfully completed</p>
-    <h3 style="color:#38bdf8">{c['title']} ({c['weeks']} · {c['classes']} Classes · {c['hours']})</h3>
-    <p>Instructor: <b>Zohaib Anwar</b> — Ethical Hacking &amp; Networking Hub</p></div></body></html>"""
+    <h2 style="font-size:40px">{_h.escape(u['name'])}</h2><p>has successfully completed</p>
+    <h3 style="color:#38bdf8">{_h.escape(c['title'])} ({c['weeks']} · {c['classes']} Classes · {c['hours']})</h3>
+    <p>Instructor: <b>Zohaib Anwar</b> — Ethical Hacking &amp; Networking Hub</p>
+    <p style="color:#93a0c9">Issued: {issued} · Certificate ID: {cert_id}</p>
+    <button onclick="window.print()" style="background:linear-gradient(90deg,#2563eb,#ff3b6b);color:#fff;border:0;padding:12px 24px;border-radius:10px;font-weight:700;cursor:pointer">Print / Save as PDF</button>
+    </div></body></html>"""
 
 @app.post("/api/contact")
 def contact(data: Contact, request: Request):
@@ -495,6 +588,8 @@ def contact(data: Contact, request: Request):
     with db() as con:
         con.execute("INSERT INTO messages(name,email,subject,body,created) VALUES(?,?,?,?,?)",
                     (data.name, data.email.lower(), data.subject, data.body, time.time()))
+    send_email("khattaksadam77@gmail.com", "Website message: "+(data.subject or "Contact form"),
+               f"From: {data.name} <{data.email.lower()}>\n\n{data.body}")
     return {"ok": True, "message": "Message received. Zohaib will reply soon."}
 
 @app.get("/api/admin/messages")
@@ -507,8 +602,9 @@ def admin_messages(authorization: str | None = Header(None)):
 def newsletter(data: Newsletter, request: Request):
     rate_limit(request, "newsletter", 10)
     with db() as con:
-        con.execute("INSERT OR IGNORE INTO newsletter(email,created) VALUES(?,?)", (data.email.lower(), time.time()))
-    return {"ok": True, "message": "Subscribed. New courses and security tips will reach your inbox."}
+        cur=con.execute("INSERT OR IGNORE INTO newsletter(email,created) VALUES(?,?)", (data.email.lower(), time.time()))
+    return {"ok": True, "message": "Subscribed. New courses and security tips will reach your inbox." if cur.rowcount
+            else "This email is already subscribed."}
 
 @app.get("/api/reviews")
 def reviews():
@@ -524,6 +620,12 @@ def add_review(data: ReviewIn, request: Request, authorization: str | None = Hea
         con.execute("INSERT INTO reviews(user_id,name,rating,body,created) VALUES(?,?,?,?,?)",
                     (u["id"], u["name"], data.rating, data.body, time.time()))
     return {"ok": True, "message": "Thanks! Your review will appear after approval."}
+
+@app.get("/api/admin/reviews")
+def admin_reviews(authorization: str | None = Header(None)):
+    require_admin(authorization)
+    with db() as con: rows=con.execute("SELECT * FROM reviews ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
 
 @app.post("/api/admin/reviews/{rid}")
 def admin_review(rid: int, data: Approve, authorization: str | None = Header(None)):
@@ -585,4 +687,4 @@ def scan(data: ScanIn, request: Request):
         return scan_url(url, fetcher=safe_fetch, fetch_external_scripts=False)
     except HTTPException: raise
     except Exception as e:
-        raise HTTPException(502, f"Scan failed: {e}")
+        raise HTTPException(502, "Scan failed — the site may be down or blocking scans. Check the URL and try again.")

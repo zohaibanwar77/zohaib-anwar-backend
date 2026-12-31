@@ -104,3 +104,30 @@ def test_daily_progress_saved():
     assert d["today"]["watch_minutes"] == 10.0 and d["today"]["lessons_completed"] == 1
     assert len(d["daily_activity"]) == 7
     assert d["courses"][0]["lessons"][0]["done"] is True and d["courses"][0]["percent"] == 8
+
+def test_profile_change_password_and_continue():
+    t=signup("prof@example.com")
+    r=c.patch("/api/me",json={"name":"New Name"},headers=auth(t)); assert r.status_code==200 and r.json()["user"]["name"]=="New Name"
+    assert c.post("/api/me/change-password",json={"current_password":"wrong","new_password":"NewPass123!"},headers=auth(t)).status_code==401
+    r=c.post("/api/me/change-password",json={"current_password":"Pass123!","new_password":"NewPass123!"},headers=auth(t))
+    assert r.status_code==200 and r.json()["token"]
+    assert c.get("/api/me",headers=auth(t)).status_code==401  # old token invalidated
+    t2=r.json()["token"]; assert c.get("/api/me",headers=auth(t2)).status_code==200
+    d=c.get("/api/me/dashboard",headers=auth(t2)).json()
+    assert "continue_learning" in d and "announcements" in d and "streak_days" in d
+
+def test_unverified_signup_no_overwrite_and_code_lockout():
+    import re
+    from app import main as _m
+    sent={}; orig=_m.send_email
+    _m.send_email=lambda to,subj,body,html=None: sent.update(body=body) or True
+    try:
+        assert c.post("/api/auth/signup",json={"name":"Victim","email":"victim@example.com","password":"Pass123!"}).status_code==200
+        code=re.search(r"\b(\d{6})\b",sent["body"]).group(1)
+        # attacker re-signup with different password must not overwrite
+        assert c.post("/api/auth/signup",json={"name":"Attacker","email":"victim@example.com","password":"Hack123!"}).status_code==200
+        code2=re.search(r"\b(\d{6})\b",sent["body"]).group(1)
+        for _ in range(5):
+            assert c.post("/api/auth/verify",json={"email":"victim@example.com","code":"000000" if code2!="000000" else "111111"}).status_code in (400,429)
+        assert c.post("/api/auth/verify",json={"email":"victim@example.com","code":code2}).status_code==429
+    finally: _m.send_email=orig
