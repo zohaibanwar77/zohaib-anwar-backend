@@ -18,7 +18,10 @@ def signup(email="student@example.com"):
         if r.json().get("needs_verification"):
             code = re.search(r"\b(\d{6})\b", sent["body"]).group(1)
             v = c.post("/api/auth/verify", json={"email": email, "code": code})
-            assert v.status_code == 200, v.text; return v.json()["token"]
+            assert v.status_code == 200, v.text
+            assert "token" not in v.json() and v.json()["requires_login"] is True  # no direct dashboard
+            lr = c.post("/api/auth/login", json={"email": email, "password": "Pass123!"})
+            assert lr.status_code == 200, lr.text; return lr.json()["token"]
         return r.json()["token"]
     finally:
         _m.send_email = orig
@@ -87,3 +90,17 @@ def test_scan_findings_have_damage_attacks_defense_benefit():
         assert f["impact"] and f["attacks"] and f["defense"] and f["benefit"], f
     csp = [f for f in report["findings"] if "unsafe-inline" in f["title"]][0]
     assert "XSS" in " ".join(csp["attacks"]) or "Cross-Site" in " ".join(csp["attacks"])
+
+
+def test_daily_progress_saved():
+    t = signup("daily@example.com")
+    c.post("/api/courses/ccna-complete/enroll", headers=auth(t))
+    at = admin_token()
+    eid = [e for e in c.get("/api/admin/enrollments", headers=auth(at)).json() if e["email"]=="daily@example.com"][0]["id"]
+    c.post(f"/api/admin/enrollments/{eid}", json={"status":"approved"}, headers=auth(at))
+    r = c.post("/api/lessons/1/watch", json={"seconds": 600, "completed": True}, headers=auth(t))
+    assert r.status_code == 200 and r.json()["saved"] is True
+    d = c.get("/api/me/dashboard", headers=auth(t)).json()
+    assert d["today"]["watch_minutes"] == 10.0 and d["today"]["lessons_completed"] == 1
+    assert len(d["daily_activity"]) == 7
+    assert d["courses"][0]["lessons"][0]["done"] is True and d["courses"][0]["percent"] == 8

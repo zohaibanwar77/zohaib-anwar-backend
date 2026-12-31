@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY, user_id INTEGER, les
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, name TEXT, email TEXT, subject TEXT, body TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS newsletter(id INTEGER PRIMARY KEY, email TEXT UNIQUE, created REAL);
 CREATE TABLE IF NOT EXISTS auth_codes(id INTEGER PRIMARY KEY, email TEXT, purpose TEXT, code_hash TEXT, expires REAL, attempts INTEGER DEFAULT 0, created REAL);
+CREATE TABLE IF NOT EXISTS watch_log(id INTEGER PRIMARY KEY, user_id INTEGER, lesson_id INTEGER, day TEXT, seconds INTEGER DEFAULT 0, completed INTEGER DEFAULT 0, created REAL);
 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, rating INTEGER, body TEXT, status TEXT DEFAULT 'pending', created REAL);
 """
 CCNA_LESSONS = [("Week 1","Class 1 — Networking & CEH Introduction"),("Week 1","Class 2 — Network Fundamentals"),
@@ -50,6 +51,9 @@ CCNA_LESSONS = [("Week 1","Class 1 — Networking & CEH Introduction"),("Week 1"
 def init_db():
     with db() as con:
         con.executescript(SCHEMA)
+        pcols=[r[1] for r in con.execute("PRAGMA table_info(progress)")]
+        if "updated" not in pcols:
+            con.execute("ALTER TABLE progress ADD COLUMN updated REAL")
         cols=[r[1] for r in con.execute("PRAGMA table_info(users)")]
         if "verified" not in cols:
             con.execute("ALTER TABLE users ADD COLUMN verified INTEGER DEFAULT 1")
@@ -238,6 +242,7 @@ class Approve(BaseModel): status: str  # approved | rejected
 class VerifyIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6)
 class EmailIn(BaseModel): email: EmailStr
 class ResetIn(BaseModel): email: EmailStr; code: str = Field(min_length=6, max_length=6); password: str = Field(min_length=1)
+class WatchIn(BaseModel): seconds: int = Field(default=0, ge=0, le=86400); completed: bool = False
 
 @app.get("/api/health")
 def health():
@@ -248,7 +253,7 @@ def health():
 
 @app.post("/api/auth/signup")
 def signup(data: Signup, request: Request):
-    rate_limit(request, "auth", 20); require_strong_password(data.password)
+    rate_limit(request, "signup", 20); require_strong_password(data.password)
     email=data.email.lower()
     with db() as con:
         existing=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
@@ -273,13 +278,13 @@ def verify(data: VerifyIn, request: Request):
     with db() as con:
         u=con.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         if not u: raise HTTPException(404, "Account not found, please sign up first")
-        if u["verified"]: return {"token": make_token(u), "user": user_json(u), "message":"Already verified. Welcome back!"}
+        if u["verified"]: return {"verified": True, "requires_login": True, "message":"Email already verified. Please login to open your dashboard."}
         check_code(con, email, "verify", data.code)
         con.execute("UPDATE users SET verified=1 WHERE id=?", (u["id"],))
         u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
     welcome_email(email, u["name"])
-    return {"token": make_token(u), "user": user_json(u),
-            "message": "Email verified — welcome to your student dashboard, "+u["name"]+"!"}
+    return {"verified": True, "requires_login": True,
+            "message": "Email verified, "+u["name"]+"! Now login with your email and password to open your student dashboard."}
 
 @app.post("/api/auth/resend")
 def resend(data: EmailIn, request: Request):
@@ -311,7 +316,7 @@ def reset_pw(data: ResetIn, request: Request):
         check_code(con, email, "reset", data.code)
         con.execute("UPDATE users SET pw=?, verified=1 WHERE id=?", (hash_pw(data.password), u["id"]))
         u=con.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
-    return {"token": make_token(u), "user": user_json(u), "message":"Password updated — welcome back, "+u["name"]+"!"}
+    return {"requires_login": True, "message":"Password updated, "+u["name"]+". Please login with your new password."}
 
 def user_json(u):
     return {"id":u["id"],"name":u["name"],"email":u["email"],"role":u["role"],
@@ -320,7 +325,7 @@ def user_json(u):
 
 @app.post("/api/auth/login")
 def login(data: Login, request: Request):
-    rate_limit(request, "auth", 20)
+    rate_limit(request, "login", 30)
     with db() as con:
         u=con.execute("SELECT * FROM users WHERE email=?", (data.email.lower(),)).fetchone()
     if not u or not check_pw(data.password, u["pw"]):
@@ -385,30 +390,87 @@ def admin_decide(eid: int, data: Approve, authorization: str | None = Header(Non
         if not cur.rowcount: raise HTTPException(404, "Enrollment not found")
     return {"id": eid, "status": data.status}
 
+def _lesson_access(con, u, lesson_id):
+    l = con.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+    if not l: raise HTTPException(404, "Lesson not found")
+    c = con.execute("SELECT * FROM courses WHERE id=?", (l["course_id"],)).fetchone()
+    e = con.execute("SELECT status FROM enrollments WHERE user_id=? AND course_id=?", (u["id"], l["course_id"])).fetchone()
+    approved = u["role"] == "admin" or (e and e["status"] == "approved") or (c and not c["price_usd"])
+    if not approved: raise HTTPException(403, "Course access not approved yet")
+    return l
+
+def _record_watch(con, u, lesson_id, seconds, completed):
+    import datetime
+    day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5))).strftime("%Y-%m-%d")  # Asia/Karachi
+    con.execute("INSERT INTO watch_log(user_id,lesson_id,day,seconds,completed,created) VALUES(?,?,?,?,?,?)",
+                (u["id"], lesson_id, day, int(seconds), 1 if completed else 0, time.time()))
+    if completed:
+        con.execute("INSERT OR REPLACE INTO progress(user_id,lesson_id,done,updated) VALUES(?,?,1,?)",
+                    (u["id"], lesson_id, time.time()))
+
 @app.post("/api/lessons/{lesson_id}/complete")
 def complete_lesson(lesson_id: int, authorization: str | None = Header(None)):
     u = current_user(authorization)
     with db() as con:
-        l = con.execute("SELECT * FROM lessons WHERE id=?", (lesson_id,)).fetchone()
-        if not l: raise HTTPException(404, "Lesson not found")
-        e = con.execute("SELECT status FROM enrollments WHERE user_id=? AND course_id=?", (u["id"], l["course_id"])).fetchone()
-        if u["role"] != "admin" and not (e and e["status"] == "approved"):
-            raise HTTPException(403, "Course access not approved yet")
-        con.execute("INSERT OR REPLACE INTO progress(user_id,lesson_id,done) VALUES(?,?,1)", (u["id"], lesson_id))
-    return {"lesson_id": lesson_id, "done": True}
+        _lesson_access(con, u, lesson_id)
+        already = con.execute("SELECT 1 FROM progress WHERE user_id=? AND lesson_id=? AND done=1", (u["id"], lesson_id)).fetchone()
+        _record_watch(con, u, lesson_id, 0, not already)
+        if already:  # keep done, just refresh timestamp
+            con.execute("UPDATE progress SET updated=? WHERE user_id=? AND lesson_id=?", (time.time(), u["id"], lesson_id))
+    return {"lesson_id": lesson_id, "done": True, "saved": True}
+
+@app.post("/api/lessons/{lesson_id}/watch")
+def watch_lesson(lesson_id: int, data: WatchIn, authorization: str | None = Header(None)):
+    """Save how much of a lesson video the student watched (daily activity)."""
+    u = current_user(authorization)
+    with db() as con:
+        _lesson_access(con, u, lesson_id)
+        _record_watch(con, u, lesson_id, data.seconds, data.completed)
+    return {"lesson_id": lesson_id, "seconds_saved": data.seconds, "completed": data.completed, "saved": True}
 
 @app.get("/api/me/dashboard")
 def dashboard(authorization: str | None = Header(None)):
+    import datetime
     u = current_user(authorization)
+    tz = datetime.timezone(datetime.timedelta(hours=5))  # Asia/Karachi
+    today = datetime.datetime.now(tz).date()
     with db() as con:
-        rows = con.execute("""SELECT c.slug,c.title,e.status,
+        rows = con.execute("""SELECT c.id cid,c.slug,c.title,c.weeks,c.classes,c.hours,e.status,
             (SELECT COUNT(*) FROM lessons WHERE course_id=c.id) total,
             (SELECT COUNT(*) FROM progress p JOIN lessons l ON l.id=p.lesson_id
              WHERE p.user_id=? AND l.course_id=c.id AND p.done=1) done
             FROM enrollments e JOIN courses c ON c.id=e.course_id WHERE e.user_id=?""",
             (u["id"], u["id"])).fetchall()
-    return {"user": user_json(u),
-            "courses": [{**dict(r), "percent": round(100*r["done"]/r["total"]) if r["total"] else 0} for r in rows]}
+        courses_out = []
+        for r in rows:
+            lessons = con.execute("""SELECT l.id,l.week,l.title,l.content_url,
+                COALESCE(p.done,0) done, p.updated
+                FROM lessons l LEFT JOIN progress p ON p.lesson_id=l.id AND p.user_id=?
+                WHERE l.course_id=? ORDER BY l.id""", (u["id"], r["cid"])).fetchall()
+            approved = r["status"] == "approved" or u["role"] == "admin"
+            courses_out.append({
+                "slug": r["slug"], "title": r["title"], "weeks": r["weeks"],
+                "classes": r["classes"], "hours": r["hours"], "status": r["status"],
+                "total": r["total"], "done": r["done"],
+                "percent": round(100*r["done"]/r["total"]) if r["total"] else 0,
+                "lessons": [{**dict(l), "done": bool(l["done"]),
+                             "content_url": l["content_url"] if approved else ""} for l in lessons]})
+        daily = []
+        for i in range(6, -1, -1):
+            day = (today - datetime.timedelta(days=i)).isoformat()
+            w = con.execute("""SELECT COALESCE(SUM(seconds),0) secs,
+                COALESCE(SUM(completed),0) completed, COUNT(DISTINCT lesson_id) lessons
+                FROM watch_log WHERE user_id=? AND day=?""", (u["id"], day)).fetchone()
+            daily.append({"day": day, "watch_seconds": w["secs"],
+                          "watch_minutes": round(w["secs"]/60, 1),
+                          "lessons_completed": w["completed"], "lessons_touched": w["lessons"]})
+        totals = con.execute("""SELECT COALESCE(SUM(seconds),0) secs, COALESCE(SUM(completed),0) completed
+            FROM watch_log WHERE user_id=?""", (u["id"],)).fetchone()
+    return {"user": user_json(u), "courses": courses_out,
+            "daily_activity": daily, "today": daily[-1],
+            "totals": {"watch_seconds": totals["secs"],
+                       "watch_minutes": round(totals["secs"]/60, 1),
+                       "lessons_completed": totals["completed"]}}
 
 @app.get("/api/me/certificate/{slug}", response_class=HTMLResponse)
 def certificate(slug: str, authorization: str | None = Header(None)):
