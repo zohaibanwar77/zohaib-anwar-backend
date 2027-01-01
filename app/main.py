@@ -850,7 +850,8 @@ class MonitorIn(BaseModel):
     alert_target: str = Field(default="", max_length=200)
 
 def _monitor_fingerprint(url: str) -> str:
-    status, headers, body = safe_fetch(url)
+    result = safe_fetch(url)
+    body = getattr(result, "body", result)
     return hashlib.sha256(body if isinstance(body, bytes)
                           else str(body).encode()).hexdigest()
 
