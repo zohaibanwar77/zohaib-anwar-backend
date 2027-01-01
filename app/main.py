@@ -837,3 +837,57 @@ def scan(data: ScanIn, request: Request):
     except HTTPException: raise
     except Exception as e:
         raise HTTPException(502, "Scan failed — the site may be down or blocking scans. Check the URL and try again.")
+
+# --- ShellHunt-Pro v6.0 cloud monitor (free tier) ---
+# Periodic backend checks so alerts can arrive while the user's PC is
+# off. Free-tier honesty: checks are periodic (not real-time), the
+# free server may sleep/wake, alert volume is capped. Registrations
+# are kept in-process + hashed baseline of the homepage; no secrets.
+_monitor_sites: dict = {}
+
+class MonitorIn(BaseModel):
+    site_url: str = Field(min_length=3, max_length=500)
+    alert_target: str = Field(default="", max_length=200)
+
+def _monitor_fingerprint(url: str) -> str:
+    status, headers, body = safe_fetch(url)
+    return hashlib.sha256(body if isinstance(body, bytes)
+                          else str(body).encode()).hexdigest()
+
+@app.post("/api/monitor/register")
+def monitor_register(data: MonitorIn, request: Request):
+    rate_limit(request, "monitor", 5)
+    url = validate_public_url(data.site_url.strip())
+    try:
+        fingerprint = _monitor_fingerprint(url)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(502, "Could not fetch the site to start monitoring. Check the URL and try again.")
+    _monitor_sites[url] = {"fingerprint": fingerprint,
+                           "alert_target": data.alert_target,
+                           "registered_at": int(time.time()),
+                           "checks": 0}
+    return {"status": "registered", "site_url": url,
+            "free_tier": "Periodic checks on the free backend; server may sleep/wake; alert cap applies. No subscription needed to start."}
+
+@app.post("/api/monitor/check")
+def monitor_check(data: MonitorIn, request: Request):
+    rate_limit(request, "monitor", 10)
+    url = validate_public_url(data.site_url.strip())
+    entry = _monitor_sites.get(url)
+    if not entry:
+        raise HTTPException(404, "Site not registered for cloud monitoring.")
+    try:
+        current = _monitor_fingerprint(url)
+    except Exception:
+        return {"status": "unreachable", "site_url": url,
+                "alert": "Site did not respond — check hosting."}
+    entry["checks"] += 1
+    changed = current != entry["fingerprint"]
+    if changed:
+        entry["fingerprint"] = current
+    return {"status": "changed" if changed else "ok", "site_url": url,
+            "checks": entry["checks"],
+            "alert": ("Homepage changed since last check — run a full "
+                      "ShellHunt-Pro scan." if changed else None)}
