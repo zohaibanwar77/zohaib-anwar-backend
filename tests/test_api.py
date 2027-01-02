@@ -166,3 +166,42 @@ def test_avatar_upload_style_remove_and_validation():
     r = c.delete("/api/me/avatar", headers=auth(t))
     assert r.status_code == 200 and not r.json()["user"]["avatar"] and not r.json()["user"]["avatar_style"]
     assert c.put("/api/me/avatar", json={"style": "neon-blue"}).status_code == 401
+
+def test_siteguard_evaluate_levels_and_alert_text():
+    from app.main import siteguard_evaluate
+    ok = siteguard_evaluate("https://example.com", fetch=lambda u: 200,
+                            ssl_check=lambda h: 90, domain_check=lambda h: 300)
+    assert ok["level"] == "ok" and ok["up"] is True and "All checks passed" in ok["alert_text"]
+    warn = siteguard_evaluate("https://example.com", fetch=lambda u: 200,
+                              ssl_check=lambda h: 10, domain_check=lambda h: 20)
+    assert warn["level"] == "warning" and "SSL" in warn["alert_text"] and "Domain" in warn["alert_text"]
+    crit = siteguard_evaluate("https://example.com", fetch=lambda u: 503,
+                              ssl_check=lambda h: -1, domain_check=lambda h: None)
+    assert crit["level"] == "critical" and "EXPIRED" in crit["alert_text"]
+
+def test_siteguard_endpoints_register_run_due(monkeypatch=None):
+    from app import main as _m
+    _m._siteguard_sites.clear()
+    orig = _m.siteguard_evaluate
+    orig_validate = _m.validate_public_url
+    _m.validate_public_url = lambda url: url  # sandbox DNS may resolve private
+    _m.siteguard_evaluate = lambda url, **kw: {"url": url, "host": "example.com",
+        "up": True, "status": 200, "response_ms": 5, "ssl_days_left": 5,
+        "domain_days_left": 300, "alerts": ["SSL soon"], "level": "warning",
+        "checked_at": 0, "alert_text": "⚠️ SiteGuard — example.com"}
+    try:
+        r = c.post("/api/siteguard/register", json={"site_url": "https://example.com", "interval_minutes": 60})
+        assert r.status_code == 200, r.text
+        assert r.json()["free_tier"]["max_sites"] == 25
+        sites = c.get("/api/siteguard/sites").json()["sites"]
+        assert sites and sites[0]["last_level"] == "warning"
+        # not due yet -> nothing checked
+        assert c.post("/api/siteguard/run-due").json()["checked"] == []
+        # force due -> alert returned
+        _m._siteguard_sites["https://example.com"]["last_check"] = 0
+        due = c.post("/api/siteguard/run-due").json()
+        assert due["checked"][0]["level"] == "warning" and due["alerts"]
+    finally:
+        _m.siteguard_evaluate = orig
+        _m.validate_public_url = orig_validate
+        _m._siteguard_sites.clear()

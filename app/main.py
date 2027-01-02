@@ -814,7 +814,7 @@ def safe_fetch(url: str):
     opener = urllib.request.build_opener(_NoRedirect)
     for _ in range(6):
         validate_public_url(current)
-        req = urllib.request.Request(current, headers={"User-Agent":"ShellHunt-Pro/5.7.9 (+https://zohaibanwar77.github.io/ShellHunt-Pro/)"})
+        req = urllib.request.Request(current, headers={"User-Agent":"ShellHunt-Pro/6.1.0 (+https://zohaibanwar77.github.io/ShellHunt-Pro/)"})
         try:
             resp = opener.open(req, timeout=10)
             status, headers, body = resp.status, dict(resp.headers), resp.read(2_000_000).decode("utf-8","ignore")
@@ -892,3 +892,162 @@ def monitor_check(data: MonitorIn, request: Request):
             "checks": entry["checks"],
             "alert": ("Homepage changed since last check — run a full "
                       "ShellHunt-Pro scan." if changed else None)}
+
+# --- SiteGuard 24/7 watch (uptime + SSL + domain, scheduled) ---
+# Free-tier honesty (also returned by the API): checks are periodic, not
+# real-time; the free server may sleep between checks, so a check can run
+# late; registry is in-process (a redeploy clears it — re-register);
+# caps below keep the free tier free. Alerts are returned as ready-to-send
+# text; delivery (Telegram/email) uses the owner's own configured channel.
+SITEGUARD_LIMITS = {
+    "max_sites": 25,
+    "min_interval_minutes": 60,
+    "default_interval_minutes": 360,
+    "checks_per_run_cap": 25,
+    "note": ("Free tier: periodic checks (not real-time), free server may "
+             "sleep/wake so checks can run late, registry resets on "
+             "redeploy. No subscription needed to start."),
+}
+_siteguard_sites: dict = {}
+
+class SiteGuardIn(BaseModel):
+    site_url: str = Field(min_length=3, max_length=500)
+    alert_target: str = Field(default="", max_length=200)
+    interval_minutes: int = Field(default=360, ge=60, le=10080)
+
+def _sg_ssl_days(host: str, timeout: float = 8.0):
+    import datetime as _dt
+    ctx = ssl.create_default_context()
+    with socket.create_connection((host, 443), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as tls:
+            cert = tls.getpeercert()
+    expires = _dt.datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z")
+    expires = expires.replace(tzinfo=_dt.timezone.utc)
+    return (expires - _dt.datetime.now(_dt.timezone.utc)).days
+
+def _sg_domain_days(host: str, timeout: float = 8.0):
+    import datetime as _dt
+    parts = host.split(".")
+    domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
+    req = urllib.request.Request(f"https://rdap.org/domain/{domain}",
+                                 headers={"User-Agent": "ShellHunt-Pro SiteGuard"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    for event in data.get("events", []):
+        if event.get("eventAction") == "expiration":
+            when = _dt.datetime.fromisoformat(event["eventDate"].replace("Z", "+00:00"))
+            return (when - _dt.datetime.now(_dt.timezone.utc)).days
+    return None
+
+def siteguard_evaluate(url: str, *, fetch=None, ssl_check=None, domain_check=None) -> dict:
+    """Uptime + SSL + domain verdict. Injectables keep it unit-testable."""
+    host = (urlparse(url).hostname or "").lower()
+    result = {"url": url, "host": host, "up": False, "status": None,
+              "response_ms": None, "ssl_days_left": None,
+              "domain_days_left": None, "alerts": [], "level": "ok",
+              "checked_at": int(time.time())}
+    started = time.time()
+    try:
+        status = fetch(url) if fetch else safe_fetch(url).status
+        result["status"] = status
+        result["up"] = bool(status and status < 500)
+        result["response_ms"] = int((time.time() - started) * 1000)
+        if not result["up"]:
+            result["alerts"].append(f"Site returned HTTP {status} — it may be down. Check hosting now.")
+    except Exception as exc:
+        result["alerts"].append(f"Site unreachable ({type(exc).__name__}) — check hosting/DNS now.")
+    try:
+        days = (ssl_check or _sg_ssl_days)(host)
+        result["ssl_days_left"] = days
+        if days < 0:
+            result["alerts"].append("SSL certificate has EXPIRED — visitors see a security warning. Renew today.")
+        elif days <= 14:
+            result["alerts"].append(f"SSL certificate expires in {days} days — renew now.")
+        elif days <= 30:
+            result["alerts"].append(f"SSL certificate expires in {days} days — plan renewal.")
+    except Exception:
+        result["alerts"].append("SSL check failed — certificate may be missing or invalid.")
+    try:
+        days = (domain_check or _sg_domain_days)(host)
+        if days is not None:
+            result["domain_days_left"] = days
+            if days <= 30:
+                result["alerts"].append(f"Domain registration expires in {days} days — renew or anyone can take it.")
+    except Exception:
+        pass  # RDAP is best-effort
+    if not result["up"] or (result["ssl_days_left"] is not None and result["ssl_days_left"] < 0):
+        result["level"] = "critical"
+    elif result["alerts"]:
+        result["level"] = "warning"
+    result["alert_text"] = siteguard_alert_text(result)
+    return result
+
+def siteguard_alert_text(result: dict) -> str:
+    icon = {"critical": "🚨", "warning": "⚠️", "ok": "✅"}[result["level"]]
+    lines = [f"{icon} SiteGuard — {result['host']}",
+             f"Status: {'UP' if result['up'] else 'DOWN'}"
+             + (f" (HTTP {result['status']}, {result['response_ms']} ms)" if result["status"] else "")]
+    if result["ssl_days_left"] is not None:
+        lines.append(f"SSL: {result['ssl_days_left']} days left")
+    if result["domain_days_left"] is not None:
+        lines.append(f"Domain: {result['domain_days_left']} days left")
+    lines += [f"• {a}" for a in result["alerts"]] or ["• All checks passed."]
+    lines.append("— ShellHunt-Pro SiteGuard (free periodic watch)")
+    return "\n".join(lines)
+
+def _sg_due(entry: dict, now: float) -> bool:
+    return now - entry.get("last_check", 0) >= entry["interval_minutes"] * 60
+
+@app.post("/api/siteguard/check")
+def siteguard_check(data: SiteGuardIn, request: Request):
+    rate_limit(request, "siteguard", 10)
+    url = validate_public_url(data.site_url.strip())
+    return {**siteguard_evaluate(url), "free_tier": SITEGUARD_LIMITS}
+
+@app.post("/api/siteguard/register")
+def siteguard_register(data: SiteGuardIn, request: Request):
+    rate_limit(request, "siteguard", 5)
+    url = validate_public_url(data.site_url.strip())
+    if url not in _siteguard_sites and len(_siteguard_sites) >= SITEGUARD_LIMITS["max_sites"]:
+        raise HTTPException(429, "Free-tier SiteGuard site cap reached.")
+    result = siteguard_evaluate(url)
+    _siteguard_sites[url] = {
+        "alert_target": data.alert_target,
+        "interval_minutes": max(data.interval_minutes, SITEGUARD_LIMITS["min_interval_minutes"]),
+        "registered_at": int(time.time()), "last_check": time.time(),
+        "checks": 1, "last_level": result["level"]}
+    return {"status": "registered", "site_url": url, "result": result,
+            "free_tier": SITEGUARD_LIMITS}
+
+@app.get("/api/siteguard/sites")
+def siteguard_sites():
+    return {"sites": [{"site_url": url, "interval_minutes": e["interval_minutes"],
+                       "checks": e["checks"], "last_level": e["last_level"],
+                       "last_check": int(e["last_check"])}
+                      for url, e in _siteguard_sites.items()],
+            "free_tier": SITEGUARD_LIMITS}
+
+@app.post("/api/siteguard/run-due")
+def siteguard_run_due(request: Request, x_cron_token: str | None = Header(None)):
+    """Scheduler entry point (external cron pings this): checks every due
+    site and returns alert texts for warning/critical results. If
+    SITEGUARD_CRON_TOKEN is set, the matching header is required."""
+    expected = os.getenv("SITEGUARD_CRON_TOKEN", "")
+    if expected and not hmac.compare_digest(x_cron_token or "", expected):
+        raise HTTPException(403, "Bad cron token.")
+    rate_limit(request, "siteguard-cron", 30)
+    now = time.time()
+    checked, alerts = [], []
+    for url, entry in list(_siteguard_sites.items()):
+        if len(checked) >= SITEGUARD_LIMITS["checks_per_run_cap"]:
+            break
+        if not _sg_due(entry, now):
+            continue
+        result = siteguard_evaluate(url)
+        entry.update({"last_check": now, "last_level": result["level"]})
+        entry["checks"] += 1
+        checked.append({"site_url": url, "level": result["level"]})
+        if result["level"] != "ok":
+            alerts.append({"site_url": url, "alert_target": entry["alert_target"],
+                           "alert_text": result["alert_text"]})
+    return {"checked": checked, "alerts": alerts, "free_tier": SITEGUARD_LIMITS}
